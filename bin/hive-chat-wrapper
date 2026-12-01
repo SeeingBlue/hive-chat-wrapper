@@ -56,7 +56,7 @@ function main() {
     return;
   }
   const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major < 22 || (major === 22 && minor < 6)) {
+  if (major < 22 || (major === 22 && minor < 18)) {
     process.stderr.write(`hive-chat-wrapper needs Node.js 22.18 or newer; this is ${process.version}.\n`);
     process.exitCode = 1;
     return;

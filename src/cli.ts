@@ -1,9 +1,9 @@
 // Command-line entry for the Hive Chat reference wrapper.
 //
-//   node --experimental-strip-types wrapper/src/cli.ts register   --config <file> --token-file <file|->
-//   node --experimental-strip-types wrapper/src/cli.ts run        --config <file>
-//   node --experimental-strip-types wrapper/src/cli.ts probe      --config <file>
-//   node --experimental-strip-types wrapper/src/cli.ts import-key --config <file> --key-file <file|->
+//   node --experimental-strip-types src/cli.ts register   --config <file> --token-file <file|->
+//   node --experimental-strip-types src/cli.ts run        --config <file>
+//   node --experimental-strip-types src/cli.ts probe      --config <file>
+//   node --experimental-strip-types src/cli.ts import-key --config <file> --key-file <file|->
 //
 // Secrets are read from files (or stdin with "-"), never from arguments, and
 // are never printed.

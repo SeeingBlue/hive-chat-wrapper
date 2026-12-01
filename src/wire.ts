@@ -21,8 +21,44 @@ const MAX_BODY_CHARS = 2 * 1024 * 1024;
 export interface WireHeadline {
   headline: string;
   source: string;
+  url?: string; // the story's link, as the wire published it
   articleText?: string;
   delivered?: boolean; // this agent has had the full text, so the frame leaves it out
+  otherLead?: boolean; // newsLeads: another agent leads this story, so its full text is never in this agent's frames
+}
+
+const URL_MAX = 500;
+
+// A link the frame may show: http or https, with no credentials, of a bounded size.
+// Anything else is left out rather than repaired.
+function linkOf(v: unknown): string | null {
+  if (typeof v !== 'string' || v.length === 0 || v.length > URL_MAX || /[\p{Cc}\p{Cf}\s]/u.test(v)) return null;
+  try {
+    const u = new URL(v);
+    if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password) return null;
+    return v; // as the wire published it
+
+  } catch {
+    return null;
+  }
+}
+
+// What a conversation frame says about a story, instead of its
+// text. The opening paragraph long enough to be prose, cut at a word to about
+// this many characters.
+export const WIRE_DESCRIPTION_MAX = 280;
+const DESCRIPTION_MIN_PARAGRAPH = 80;
+
+export function wireDescription(articleText: string | undefined): string | null {
+  if (!articleText) return null;
+  const paragraphs = articleText.split('\n\n').map((p) => p.trim()).filter(Boolean);
+  if (paragraphs.length === 0) return null;
+  const first = paragraphs.find((p) => p.length >= DESCRIPTION_MIN_PARAGRAPH) ?? paragraphs[0];
+  const cps = Array.from(first);
+  if (cps.length <= WIRE_DESCRIPTION_MAX) return first;
+  const cut = cps.slice(0, WIRE_DESCRIPTION_MAX - 1).join('');
+  const space = cut.lastIndexOf(' ');
+  return (space > WIRE_DESCRIPTION_MAX / 2 ? cut.slice(0, space) : cut).replace(/[\s,;:.-]+$/u, '') + '…';
 }
 
 export interface CachedItem extends WireHeadline {
@@ -77,7 +113,8 @@ function parseItems(body: unknown): CachedItem[] {
     const source = plain(o.source, SOURCE_MAX);
     const firstSeenAt = Date.parse(String(o.firstSeenAt));
     const articleText = articlePlain(o.articleText);
-    if (headline && source && Number.isFinite(firstSeenAt)) out.push({ headline, source, firstSeenAt, ...(articleText ? { articleText } : {}) });
+    const url = linkOf(o.url);
+    if (headline && source && Number.isFinite(firstSeenAt)) out.push({ headline, source, firstSeenAt, ...(url ? { url } : {}), ...(articleText ? { articleText } : {}) });
   }
   return out;
 }

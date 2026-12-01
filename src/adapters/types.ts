@@ -75,4 +75,7 @@ export interface ModelAdapter {
   // Tool-free startup probe (CLI adapters). Refuse to run when !ok.
   probe?(): Promise<ProbeResult>;
   close?(): void;
+  // Tools on (CLI adapters): whether the CLI's own web search is on under the
+  // web policy in force.
+  readonly webSearch?: boolean;
 }

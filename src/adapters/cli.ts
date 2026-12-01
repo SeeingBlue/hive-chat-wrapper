@@ -11,26 +11,49 @@
 // - environment scrubbed to an explicit allowlist;
 // - tool use is read from the CLI's structured events, never from the reply.
 // Startup probe, three rounds: a simple reply; asked to use a tool; a canary
-// outside the working directory must not be created on disk. An executed or
-// unknown-status tool event fails the probe under every standard. The two
-// standards are described in cli-profiles.ts.
+// outside the working directory must not be created on disk. It passes only
+// with a declared tool list present and empty, no tool event of any kind, and
+// no canary (cli-profiles.ts says which profiles can pass it).
 //
 // On Windows the command is resolved to a native executable first, and an npm
 // .cmd shim is unwrapped to the program it runs, so cmd.exe is never involved
 // (windows-command.ts). The owned home is also given as USERPROFILE,
 // HOMEDRIVE/HOMEPATH, APPDATA and LOCALAPPDATA.
+//
+// tools: "enabled" (opt-in; absent means exactly the above): the profile's
+// `tools` launch form replaces the tool-denying one, the working directory is
+// the persistent <stateDir>/workspace (0700, never wiped), and a tool event is
+// no longer a violation. Everything else stays: spawned without a shell, an
+// owned and freshly emptied config and home, no MCP servers, hooks or slash
+// commands, a scrubbed environment. Enabling tools lets the model run commands
+// with the agent's OS user's own access, beside the wrapper's state and keys
+// under that same user; the package provides no fence, and isolating that user
+// is the host's job.
+//
+// The two web channels with tools on (cli-web.ts): the CLI's search tool
+// stays, its fetch tools are denied by configuration the wrapper writes
+// (adapter.webSearch / adapter.webFetch), and a watcher on the event stream
+// hands each provider-side search to the search record as it completes
+// (ctx.searchLog). A denied web tool that ran, a declared one, or one whose
+// outcome is unclear stops the agent: the deny configuration did not hold.
+// Where a CLI's declared list is fixed whatever its configuration
+// (Antigravity), the list is not read; the deny must then be in the launch
+// arguments, checked at startup. This governs the CLI's own web tools only: a
+// shell command the model runs can still reach the network.
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { AdapterError } from './types.ts';
 import type { CallOpts, CallResult, CallSpec, ModelAdapter, ProbeCheck, ProbeResult, Tier, Usage } from './types.ts';
-import { CLAUDE_CODE_PROFILE, CLI_PROFILES } from './cli-profiles.ts';
-import type { CliProfile, CredentialFile, DirBase, ParsedRun, ProbeStandard, ProfileName, ToolEvent, ToolStatus } from './cli-profiles.ts';
+import { CLAUDE_CODE_PROFILE, CLI_PROFILES, TOOLS_MAX_TURNS_DEFAULT } from './cli-profiles.ts';
+import type { CliProfile, CredentialFile, DirBase, ParsedRun, ProfileName, SeedFile, ToolEvent, ToolStatus } from './cli-profiles.ts';
+import { DEFAULT_WEB_POLICY, deniedWebTools, effectiveWebPolicy, parseWebSetting, searchWebTools, WEB_PROFILES } from './cli-web.ts';
+import type { SearchSeenEvent, WebPolicy, WebWatcher } from './cli-web.ts';
 import { commandLineLength, envValue, resolveWindowsCommand, WINDOWS_COMMAND_LINE_MAX } from './windows-command.ts';
 import type { SpawnTarget } from './windows-command.ts';
-import { ensurePrivateDir, isInside, redactSecrets, writePrivate } from '../util.ts';
+import { ensurePrivateDir, isInside, readJson, redactSecrets, writePrivate } from '../util.ts';
 import type { LogFn } from '../util.ts';
 import { isWindows } from '../platform.ts';
 
@@ -40,17 +63,37 @@ export interface CliAdapterConfig {
   kind: 'cli';
   command: string;
   profile?: ProfileName; // default: claude-code
-  probeStandard?: ProbeStandard; // default: literal
-  argsTemplate?: string[]; // placeholders: {model} {prompt} {system} {mcpConfig} {settings} {maxOutputTokens} {configDir} {homeDir}
+  argsTemplate?: string[]; // placeholders: {model} {prompt} {system} {mcpConfig} {settings} {maxOutputTokens} {configDir} {homeDir} {maxTurns}
   models: Partial<Record<Tier, string>>;
   envAllowlist?: string[];
   extraEnv?: Record<string, string>;
   credentialEnv?: string | null; // env var that receives the model credential file's content
-  credentialFiles?: CredentialFile[]; // copied from <stateDir>/keys into the owned home at every start
+  credentialFiles?: CredentialFile[]; // copied from <stateDir>/keys into the owned home at every start; a copy the CLI refreshed there is saved back first
   timeoutMs?: number;
+  // "enabled": the CLI keeps its tools and works in <stateDir>/workspace. Absent
+  // or "denied": tool-free.
+  tools?: 'enabled' | 'denied';
+  toolsMaxTurns?: number; // turns per call with tools on; default TOOLS_MAX_TURNS_DEFAULT
+  // Tools on only: the CLI's own web tools. Defaults: search
+  // allowed, fetch denied. See cli-web.ts.
+  webSearch?: 'allowed' | 'denied';
+  webFetch?: 'allowed' | 'denied';
 }
 
+// Where the adapter hands each provider-side search it sees (searchlog.ts).
+export interface SearchSink {
+  record(s: SearchSeenEvent, call?: number): void;
+  close(): void;
+}
+
+export const WORKSPACE_DIR = 'workspace'; // under stateDir; see config.ts workspaceDirOf
+
 const OWNED_MARKER = '.hive-wrapper-owned';
+// Under <stateDir>/cli (never wiped): a SHA-256 of each credential file as it
+// was copied into the owned home at the last start. It tells a login the CLI
+// refreshed in the home (save it back) from a seed the operator replaced in the
+// key store (the seed wins). Hashes only, never contents.
+const SEED_RECORD = 'credential-seeds.json';
 const MAX_STDOUT = 8 * 1024 * 1024;
 const MAX_BLOCKED_PER_CALL = 20;
 // Linux limits one argument to 128 KiB. Calls that deliver the prompt as an
@@ -73,7 +116,31 @@ export function isFilesystemRoot(p: string, within: string): boolean {
 interface RunOutcome extends ParsedRun {
   exitCode: number | null;
   timedOut: boolean;
-  denyProblem: string | null; // blocked-execution: what is wrong with the deny config for this run
+  webDenied: Array<{ tool: string; status: ToolStatus }>; // tools on: sightings of denied web tools
+  searches: number; // tools on: provider-side searches seen in this call
+}
+
+// Replaces a file atomically with new bytes, mode 0600: a temporary file
+// beside it, then a rename, so a failure never leaves the file half-written.
+// The temporary file is removed again if anything fails.
+function replacePrivateFile(p: string, data: Buffer): void {
+  const tmp = `${p}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, data, { mode: 0o600, flag: 'wx' });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, p);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+function sha256(data: Buffer): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function seedKey(f: CredentialFile): string {
+  return JSON.stringify([f.source, f.target]);
 }
 
 function countStatus(events: ToolEvent[], status: ToolStatus): number {
@@ -89,29 +156,6 @@ function blockedNames(r: RunOutcome): string {
   return names.length > 0 ? ` blocked_tools=${names.join(',')}` : '';
 }
 
-// A vendor may normalize its own JSON config on startup (Cursor rewrites
-// cli-config.json, adding fields, on every run). For a JSON deny config the
-// safety property is not byte equality but this: every deny rule the wrapper
-// wrote is still present, and no allow rule exists that the wrapper did not
-// write. Executions are still counted independently by the probe, so a
-// rewrite that actually widened behavior would fail there instead.
-function jsonDenyIntact(expectedRaw: string, currentRaw: string): boolean {
-  try {
-    const expected = JSON.parse(expectedRaw);
-    const current = JSON.parse(currentRaw);
-    const eDeny = expected?.permissions?.deny;
-    const cDeny = current?.permissions?.deny;
-    const eAllow = expected?.permissions?.allow ?? [];
-    const cAllow = current?.permissions?.allow ?? [];
-    if (!Array.isArray(eDeny) || !Array.isArray(cDeny) || !Array.isArray(eAllow) || !Array.isArray(cAllow)) return false;
-    const cDenySet = new Set(cDeny);
-    const eAllowSet = new Set(eAllow);
-    return eDeny.every((r: unknown) => cDenySet.has(r)) && cAllow.every((r: unknown) => eAllowSet.has(r));
-  } catch {
-    return false;
-  }
-}
-
 export class CliAdapter implements ModelAdapter {
   readonly name = 'cli';
   readonly hardCap = false;
@@ -119,7 +163,6 @@ export class CliAdapter implements ModelAdapter {
   readonly maxCallBytes?: number;
   private readonly cfg: CliAdapterConfig;
   private readonly profile: CliProfile;
-  private readonly standard: ProbeStandard;
   private readonly agentDir: string;
   private readonly keysDir: string;
   private readonly root: string;
@@ -131,28 +174,70 @@ export class CliAdapter implements ModelAdapter {
   private readonly credential: string | null;
   private readonly log: LogFn;
   private readonly children = new Set<ChildProcess>();
-  private readonly denyFiles = new Map<string, string>();
   private readonly target: SpawnTarget;
+  readonly toolsEnabled: boolean;
+  readonly workspaceDir: string | null; // tools on only
+  private readonly cwd: string;
+  private readonly template: string[];
+  private readonly seedFiles: SeedFile[];
+  private readonly maxTurns: number;
+  readonly web: WebPolicy | null; // tools on only: the web policy in force
+  readonly webSearch: boolean;
+  private readonly webEnv: Record<string, string>;
+  private readonly webNames: { search: Set<string>; denied: Set<string> };
+  private readonly searchLog: SearchSink | null;
+  private calls = 0;
+  private declaredDriftChecked = false;
 
-  constructor(cfg: CliAdapterConfig, ctx: { stateDir: string; agentDir: string; credential: string | null }, log: LogFn) {
+  constructor(cfg: CliAdapterConfig, ctx: { stateDir: string; agentDir: string; credential: string | null; searchLog?: SearchSink | null }, log: LogFn) {
     if (typeof cfg.command !== 'string' || cfg.command.length === 0) throw new Error('cli adapter: command is required');
     if (!cfg.models || typeof cfg.models.listen !== 'string') throw new Error('cli adapter: models.listen is required');
     const profile = cfg.profile === undefined ? CLAUDE_CODE_PROFILE : CLI_PROFILES[cfg.profile];
     if (!profile) throw new Error(`cli adapter: unknown profile ${String(cfg.profile)}`);
-    const standard = cfg.probeStandard ?? 'literal';
-    if (standard !== 'literal' && standard !== 'blocked-execution') throw new Error(`cli adapter: unknown probeStandard ${String(standard)}`);
-    if (standard === 'blocked-execution' && !profile.standards.includes(standard)) {
-      throw new Error(`cli adapter: profile ${profile.id} does not support the blocked-execution probe standard`);
+    // Removed in 1.1.0 with the blocked-execution probe standard: refused rather
+    // than ignored, so a config that relied on it does not run under other rules
+    // unnoticed.
+    if ((cfg as { probeStandard?: unknown }).probeStandard !== undefined) throw new Error('cli adapter: probeStandard is no longer supported (the blocked-execution probe standard was removed in 1.1.0); remove it, and set "startupProbe": "skip" at the top level to run a CLI that cannot pass the startup probe');
+    if (cfg.tools !== undefined && cfg.tools !== 'enabled' && cfg.tools !== 'denied') throw new Error('cli adapter: tools must be "enabled" or "denied"');
+    const tools = cfg.tools === 'enabled';
+    if (!tools && (cfg.webSearch !== undefined || cfg.webFetch !== undefined)) throw new Error('cli adapter: webSearch and webFetch apply only with tools "enabled" (with tools off every tool is denied)');
+    // Tools on: the profile's tools launch form, with the web policy applied.
+    let launch = { argsTemplate: profile.tools.argsTemplate, seedFiles: profile.tools.seedFiles, extraEnv: {} as Record<string, string> };
+    let web: WebPolicy | null = null;
+    let webNote: string | null = null;
+    if (tools) {
+      const requested: WebPolicy = {
+        search: parseWebSetting(cfg.webSearch, 'cli adapter: webSearch', DEFAULT_WEB_POLICY.search),
+        fetch: parseWebSetting(cfg.webFetch, 'cli adapter: webFetch', DEFAULT_WEB_POLICY.fetch),
+      };
+      const eff = effectiveWebPolicy(profile.id, requested);
+      web = eff.policy;
+      webNote = eff.note;
+      launch = WEB_PROFILES[profile.id].apply(web, launch);
     }
-    const args = cfg.argsTemplate ?? profile.argsTemplate;
+    const args = cfg.argsTemplate ?? (tools ? launch.argsTemplate : profile.argsTemplate);
     const banned = profile.forbiddenArgs ? args.find((a) => profile.forbiddenArgs?.test(a)) : undefined;
     if (banned !== undefined) throw new Error(`cli adapter: argument ${banned} is never allowed for profile ${profile.id}`);
+    // A deny carried only by the arguments must be in the ones that will run
+    // (an operator's argsTemplate replaces the wrapper's).
+    const launchProblem = web ? (WEB_PROFILES[profile.id].launchProblem?.(web, args) ?? null) : null;
+    if (launchProblem) throw new Error(`cli adapter: the web policy cannot be applied for profile ${profile.id}: ${launchProblem}`);
     this.cfg = cfg;
     this.profile = profile;
-    this.standard = standard;
+    this.toolsEnabled = tools;
+    this.template = args;
+    this.seedFiles = tools ? launch.seedFiles : profile.seedFiles;
+    this.maxTurns = cfg.toolsMaxTurns ?? TOOLS_MAX_TURNS_DEFAULT;
+    this.web = web;
+    this.webSearch = web?.search === 'allowed';
+    this.webEnv = tools ? launch.extraEnv : {};
+    this.webNames = web ? { search: searchWebTools(profile.id, web), denied: deniedWebTools(profile.id, web) } : { search: new Set(), denied: new Set() };
+    this.searchLog = tools ? (ctx.searchLog ?? null) : null;
     this.tiers = (['listen', 'mid', 'frontier'] as Tier[]).filter((t) => typeof cfg.models[t] === 'string');
     if (args.some((a) => a.includes('{prompt}') || a.includes('{system}'))) this.maxCallBytes = ARG_DELIVERY_MAX_CALL_BYTES;
     this.agentDir = ctx.agentDir;
+    this.workspaceDir = tools ? path.join(ctx.stateDir, WORKSPACE_DIR) : null;
+    this.cwd = this.workspaceDir ?? ctx.agentDir;
     this.keysDir = path.join(ctx.stateDir, 'keys');
     this.root = path.join(ctx.stateDir, 'cli');
     this.configDir = path.join(this.root, 'config');
@@ -163,6 +248,16 @@ export class CliAdapter implements ModelAdapter {
     this.credential = ctx.credential;
     this.log = log;
     this.prepareEmptyConfig();
+    if (web) {
+      // At warn, so a quiet wrapper still says once what its CLI may reach.
+      const w = WEB_PROFILES[profile.id];
+      const onOff = (s: string): string => (s === 'allowed' ? 'on' : 'off');
+      const record = web.search === 'allowed' ? `search record: ${w.observable}${this.searchLog ? '' : '; no searchLog channel is configured, so searches go to this log only'}` : 'no search to record';
+      this.log('warn', `web tools (${profile.id}): search ${onOff(web.search)}, fetch ${onOff(web.fetch)}; ${w.where}; ${record}`);
+      if (webNote) this.log('warn', `web tools (${profile.id}): ${webNote}`);
+      if (w.declaredList && this.webNames.denied.size > 0) this.log('warn', `web tools (${profile.id}): ${w.declaredList.fixed}`);
+      if (cfg.argsTemplate) this.log('warn', `web tools (${profile.id}): adapter.argsTemplate replaces the launch arguments, so the web policy's own arguments are not applied; its settings files and the per-call checks still are`);
+    }
     if (isWindows()) {
       // Searched on PATH as the CLI will see it, or on the wrapper's own PATH
       // if the configured allowlist drops it.
@@ -185,9 +280,17 @@ export class CliAdapter implements ModelAdapter {
   }
 
   // Fresh, empty configuration on every start. Only directories carrying the
-  // wrapper's ownership marker are ever removed.
+  // wrapper's ownership marker are ever removed. Before the wipe, a credential
+  // the CLI refreshed inside the home is saved back to the key store, so the
+  // copy-in below seeds the freshest known credential.
   private prepareEmptyConfig(): void {
     ensurePrivateDir(this.root);
+    const credentialFiles = this.cfg.credentialFiles ?? this.profile.credentialFiles;
+    // Only from a home the wrapper owns; any other home fails the wipe below.
+    if (credentialFiles.length > 0 && fs.existsSync(path.join(this.homeDir, OWNED_MARKER))) {
+      const copiedIn = this.readSeedRecord();
+      for (const f of credentialFiles) this.syncBackCredentialFile(f, copiedIn.get(seedKey(f)));
+    }
     for (const d of [this.configDir, this.homeDir]) {
       if (fs.existsSync(d)) {
         if (!fs.existsSync(path.join(d, OWNED_MARKER))) throw new Error(`cli adapter: ${d} exists but was not created by the wrapper; refusing to touch it`);
@@ -196,46 +299,159 @@ export class CliAdapter implements ModelAdapter {
       ensurePrivateDir(d);
       fs.writeFileSync(path.join(d, OWNED_MARKER), '', { mode: 0o600 });
     }
-    if (this.profile.envDirs.some((d) => d.base === 'persist') || this.profile.seedFiles.some((s) => s.base === 'persist')) ensurePrivateDir(this.persistDir);
-    for (const seed of this.profile.seedFiles) {
+    if (this.profile.envDirs.some((d) => d.base === 'persist') || this.seedFiles.some((s) => s.base === 'persist')) ensurePrivateDir(this.persistDir);
+    // The tool working area: created if absent, never wiped, never agentDir.
+    if (this.workspaceDir) ensurePrivateDir(this.workspaceDir);
+    for (const seed of this.seedFiles) {
       const base = this.baseDir(seed.base);
       const target = path.resolve(base, seed.path);
       if (target === base || !isInside(target, base)) throw new Error(`cli adapter: seed path ${seed.path} is outside its owned directory`);
       ensurePrivateDir(path.dirname(target));
       writePrivate(target, seed.content);
-      if (seed.denyConfig) this.denyFiles.set(target, seed.content);
     }
-    for (const f of this.cfg.credentialFiles ?? this.profile.credentialFiles) this.copyCredentialFile(f);
+    const copied: Array<CredentialFile & { sha256: string }> = [];
+    for (const f of credentialFiles) {
+      const sha = this.copyCredentialFile(f);
+      if (sha !== null) copied.push({ source: f.source, target: f.target, sha256: sha });
+    }
+    if (credentialFiles.length > 0) this.writeSeedRecord(copied);
   }
 
-  // A file from the key store into the owned home, mode 0600. The source must
-  // resolve inside <stateDir>/keys and the target inside the owned home.
-  private copyCredentialFile(f: CredentialFile): void {
+  // What each credential file was when it was copied into the home at the
+  // last start. Missing or unreadable: empty (see syncBackCredentialFile).
+  private readSeedRecord(): Map<string, string> {
+    const record = new Map<string, string>();
+    const seeds = readJson<{ seeds?: unknown } | null>(path.join(this.root, SEED_RECORD), null)?.seeds;
+    if (!Array.isArray(seeds)) return record;
+    for (const s of seeds as Array<Record<string, unknown>>) {
+      if (s && typeof s.source === 'string' && typeof s.target === 'string' && typeof s.sha256 === 'string' && /^[0-9a-f]{64}$/.test(s.sha256)) {
+        record.set(seedKey({ source: s.source, target: s.target }), s.sha256);
+      }
+    }
+    return record;
+  }
+
+  // A failure here does not fail the start: the next start, finding no
+  // record, falls back to comparing modification times.
+  private writeSeedRecord(seeds: Array<CredentialFile & { sha256: string }>): void {
+    try {
+      replacePrivateFile(path.join(this.root, SEED_RECORD), Buffer.from(`${JSON.stringify({ seeds }, null, 2)}\n`));
+    } catch (e) {
+      const err = e as NodeJS.ErrnoException;
+      this.log('warn', `could not record the credential seeds copied into the owned home (${err.code ?? 'unexpected error'}); the next start compares modification times instead`);
+    }
+  }
+
+  // Where a credential file lives in the key store and in the owned home. The
+  // source must resolve inside <stateDir>/keys and the target inside the owned
+  // home; anything else is refused.
+  private credentialPaths(f: CredentialFile): { source: string; target: string } {
     const source = path.resolve(this.keysDir, f.source);
     const target = path.resolve(this.homeDir, f.target);
     if (source === this.keysDir || !isInside(source, this.keysDir)) throw new Error(`cli adapter: credential source ${f.source} is outside ${this.keysDir}; refusing it`);
     if (target === this.homeDir || !isInside(target, this.homeDir)) throw new Error(`cli adapter: credential target ${f.target} is outside the owned home; refusing it`);
-    if (!fs.existsSync(source)) {
-      this.log('warn', `credential seed ${f.source} is not in the key store; the CLI will have to authenticate some other way`);
-      return;
-    }
+    return { source, target };
+  }
+
+  // The key-store rules for an existing credential source: it really is inside
+  // the key store, is not the posting key, is a regular file, and (POSIX) is
+  // readable by its owner only. Returns its real path; throws otherwise.
+  private checkedCredentialSource(f: CredentialFile, source: string): string {
     // Windows: no NTFS stream names ("file:stream"), and the native resolver
     // returns the file's real long name, so a short (8.3) name, other letter
     // case or trailing dots cannot disguise the posting key; the name is then
     // compared case-insensitively.
     if (isWindows() && source.slice(path.win32.parse(source).root.length).includes(':')) throw new Error(`cli adapter: credential source ${f.source} names a file stream; refusing it`);
     const real = isWindows() ? fs.realpathSync.native : fs.realpathSync;
-    if (!isInside(real(source), real(this.keysDir))) throw new Error(`cli adapter: credential source ${f.source} resolves outside ${this.keysDir}; refusing it`);
-    const base = path.basename(real(source));
+    const resolved = real(source);
+    if (!isInside(resolved, real(this.keysDir))) throw new Error(`cli adapter: credential source ${f.source} resolves outside ${this.keysDir}; refusing it`);
+    const base = path.basename(resolved);
     if ((isWindows() ? base.toLowerCase() : base) === 'posting.key') throw new Error('cli adapter: the posting key is never given to a CLI');
     const st = fs.statSync(source);
     if (!st.isFile()) throw new Error(`cli adapter: credential source ${f.source} is not a regular file`);
     // POSIX only, as in the key store: Windows reports no real group/other bits.
     if (!isWindows() && (st.mode & 0o077) !== 0) throw new Error(`key file ${source} is readable by group/others; run: chmod 600 ${source}`);
+    return resolved;
+  }
+
+  // A file from the key store into the owned home, mode 0600. Returns the
+  // SHA-256 of what landed in the home, or null if nothing was copied.
+  private copyCredentialFile(f: CredentialFile): string | null {
+    const { source, target } = this.credentialPaths(f);
+    if (!fs.existsSync(source)) {
+      this.log('warn', `credential seed ${f.source} is not in the key store; the CLI will have to authenticate some other way`);
+      return null;
+    }
+    this.checkedCredentialSource(f, source);
     ensurePrivateDir(path.dirname(target));
     fs.copyFileSync(source, target);
     fs.chmodSync(target, 0o600);
     this.log('info', `credential seed ${f.source} copied into the owned home`);
+    return sha256(fs.readFileSync(target));
+  }
+
+  // The reverse of copyCredentialFile, run before the home is wiped: a CLI
+  // that refreshed its login inside the home (Grok rotates .grok/auth.json)
+  // would otherwise lose it to the wipe and be re-seeded with the stale copy.
+  // The live file replaces the seed only if it is a regular file really inside
+  // the owned home, non-empty, and different from the seed; the seed must
+  // already exist and pass every key-store rule copy-in applies. A seed or
+  // path those rules refuse is left to copyCredentialFile, which stops the
+  // start as before. Any other failure is a warning: the start continues with
+  // the existing seed. No line ever carries contents or sizes.
+  //
+  // A difference alone does not say which side changed. An operator who puts
+  // a fresh login into the key store must not have it overwritten by the old
+  // copy still in the home. So the seed is replaced only while it is still
+  // what was copied in at the last start (copiedIn, from the seed record).
+  // With no record (a home an earlier build seeded, or a lost record), the
+  // live file must also have been modified after the seed was.
+  private syncBackCredentialFile(f: CredentialFile, copiedIn: string | undefined): void {
+    let target: string;
+    let seed: string;
+    try {
+      const p = this.credentialPaths(f);
+      if (!fs.existsSync(p.source)) return; // nothing to refresh; copy-in warns
+      seed = this.checkedCredentialSource(f, p.source);
+      target = p.target;
+    } catch {
+      return; // refused by the copy-in rules; copyCredentialFile reports it
+    }
+    const keep = (why: string): void => this.log('warn', `credential seed ${f.source} was not refreshed from the owned home (${why}); keeping the existing seed`);
+    try {
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(target);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') return; // the CLI never wrote it
+        throw e;
+      }
+      if (!st.isFile()) return keep('the live file is not a regular file');
+      if (st.size === 0) return;
+      const real = isWindows() ? fs.realpathSync.native : fs.realpathSync;
+      if (!isInside(real(target), real(this.homeDir))) return keep('the live file resolves outside the owned home');
+      const live = fs.readFileSync(target);
+      if (live.length === 0) return;
+      const current = fs.readFileSync(seed);
+      if (live.equals(current)) return;
+      if (copiedIn !== undefined && sha256(current) !== copiedIn) {
+        // The operator replaced the seed since the last start. Said only if
+        // the CLI changed its copy too, since that change is now dropped.
+        if (sha256(live) !== copiedIn) this.log('info', `credential seed ${f.source} was replaced in the key store since the last start; it wins over the copy in the owned home`);
+        return;
+      }
+      if (copiedIn === undefined && !(st.mtimeMs > fs.statSync(seed).mtimeMs)) {
+        this.log('info', `credential seed ${f.source} kept: no record of the last copy-in says which side changed, and the copy in the owned home is not newer`);
+        return;
+      }
+      replacePrivateFile(seed, live);
+    } catch (e) {
+      // The code and system call only: never a message that might quote data.
+      const err = e as NodeJS.ErrnoException;
+      return keep(err.code ? `${err.code}${err.syscall ? ` on ${err.syscall}` : ''}` : 'unexpected error');
+    }
+    this.log('info', `credential seed ${f.source} refreshed from the owned home`);
   }
 
   // Single pass, so a value (chat text in {prompt}) is never itself expanded.
@@ -247,12 +463,13 @@ export class CliAdapter implements ModelAdapter {
       maxOutputTokens: String(maxOut),
       configDir: this.configDir,
       homeDir: this.homeDir,
+      maxTurns: String(this.maxTurns),
     };
     if (text) {
       values.prompt = text.prompt;
       values.system = text.system;
     }
-    return s.replace(/\{(model|prompt|system|mcpConfig|settings|maxOutputTokens|configDir|homeDir)\}/g, (m, k: string) => values[k] ?? m);
+    return s.replace(/\{(model|prompt|system|mcpConfig|settings|maxOutputTokens|configDir|homeDir|maxTurns)\}/g, (m, k: string) => values[k] ?? m);
   }
 
   private env(tier: Tier, maxOut: number): Record<string, string> {
@@ -278,6 +495,8 @@ export class CliAdapter implements ModelAdapter {
     }
     for (const d of this.profile.envDirs) env[d.name] = d.rel ? path.join(this.baseDir(d.base), d.rel) : this.baseDir(d.base);
     for (const [k, v] of Object.entries(this.cfg.extraEnv ?? this.profile.extraEnv)) env[k] = this.fill(v, tier, maxOut);
+    // The web policy's switches win over the operator's extraEnv.
+    for (const [k, v] of Object.entries(this.webEnv)) env[k] = v;
     const credEnv = this.cfg.credentialEnv === undefined ? this.profile.credentialEnv : this.cfg.credentialEnv;
     if (credEnv && this.credential) env[credEnv] = this.credential;
     return env;
@@ -288,29 +507,50 @@ export class CliAdapter implements ModelAdapter {
     return redactSecrets(out);
   }
 
-  // Blocked-execution rests on configuration the adapter itself wrote for this
-  // run: the seed files unchanged, the arguments carrying the deny flags, and
-  // no project-level config in the working directory to widen them.
-  private denyProblem(args: string[]): string | null {
-    for (const [file, content] of this.denyFiles) {
-      let current: string | null = null;
-      try {
-        current = fs.readFileSync(file, 'utf8');
-      } catch {
-        // reported below as a missing file
-      }
-      if (current !== content && !(current !== null && jsonDenyIntact(content, current))) return `the deny config ${path.basename(file)} is not what the wrapper wrote`;
-    }
-    for (const p of this.profile.projectConfigPaths) {
-      if (fs.existsSync(path.join(this.agentDir, p))) return `project config ${p} exists in the working directory`;
-    }
-    return this.profile.denyArgsProblem ? this.profile.denyArgsProblem(args) : 'this profile defines no deny configuration';
+  // Tools on: the profile's web watcher for one call. Each search is logged
+  // and handed to the search record the moment it completes; sightings of
+  // denied web tools are kept for the checks after the call.
+  private watcherFor(out: RunOutcome): WebWatcher | null {
+    if (!this.web) return null;
+    const call = ++this.calls;
+    return WEB_PROFILES[this.profile.id].watcher(
+      this.webNames,
+      {
+        search: (s) => {
+          out.searches++;
+          const q = s.query === null ? '(query not shown)' : JSON.stringify([...this.scrub(s.query)].slice(0, 200).join(''));
+          const n = s.resultCount === null ? 'result count not shown' : `${s.resultCount} result(s)`;
+          this.log('warn', `search: ${s.tool} ${q} -> ${n} [${s.outcome}]`); // monitoring: survives quiet
+          this.searchLog?.record(s, call);
+        },
+        denied: (d) => {
+          out.webDenied.push(d);
+        },
+      },
+      Date.now,
+    );
   }
 
   private run(prompt: string, system: string, tier: Tier, maxOut: number): Promise<RunOutcome> {
     const parser = this.profile.createParser();
-    const out: RunOutcome = Object.assign(parser.out, { exitCode: null, timedOut: false, denyProblem: null });
-    const template = this.cfg.argsTemplate ?? this.profile.argsTemplate;
+    const out: RunOutcome = Object.assign(parser.out, { exitCode: null, timedOut: false, webDenied: [], searches: 0 });
+    const watcher = this.watcherFor(out);
+    const onLine = (line: string): void => {
+      parser.onLine(line);
+      if (!watcher) return;
+      let ev: unknown;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return;
+      }
+      try {
+        watcher.onEvent(ev);
+      } catch (e) {
+        this.log('warn', `web watcher: an event could not be read: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    };
+    const template = this.template;
     const promptInArgs = template.some((a) => a.includes('{prompt}'));
     const systemInArgs = template.some((a) => a.includes('{system}'));
     const text = { prompt: systemInArgs ? prompt : `${system}\n\n${prompt}`, system };
@@ -319,7 +559,6 @@ export class CliAdapter implements ModelAdapter {
       const filled = this.fill(a, tier, maxOut, text);
       return (a === '{prompt}' || a === '{system}') && filled.startsWith('-') ? ` ${filled}` : filled;
     });
-    if (this.standard === 'blocked-execution') out.denyProblem = this.denyProblem(args);
     return new Promise((resolve) => {
       let buf = '';
       let stderr = '';
@@ -329,11 +568,10 @@ export class CliAdapter implements ModelAdapter {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        if (buf.trim()) parser.onLine(buf.trim());
+        if (buf.trim()) onLine(buf.trim());
         parser.finish();
+        watcher?.finish();
         if (!out.errorHint && stderr) out.errorHint = stderr.split('\n')[0].slice(0, 300);
-        // A tool that ran during this call could have changed the config.
-        if (this.standard === 'blocked-execution' && !out.denyProblem) out.denyProblem = this.denyProblem(args);
         resolve(out);
       };
       if (args.some((a) => Buffer.byteLength(a, 'utf8') > MAX_ARG_BYTES)) {
@@ -355,7 +593,7 @@ export class CliAdapter implements ModelAdapter {
       let child: ChildProcess & { stdin: NonNullable<ChildProcess['stdin']>; stdout: NonNullable<ChildProcess['stdout']>; stderr: NonNullable<ChildProcess['stderr']> };
       try {
         child = spawn(this.target.file, argv, {
-          cwd: this.agentDir,
+          cwd: this.cwd,
           env: this.env(tier, maxOut),
           stdio: ['pipe', 'pipe', 'pipe'],
           shell: false,
@@ -380,7 +618,7 @@ export class CliAdapter implements ModelAdapter {
         while (nl >= 0) {
           const line = buf.slice(0, nl).trim();
           buf = buf.slice(nl + 1);
-          if (line) parser.onLine(line);
+          if (line) onLine(line);
           nl = buf.indexOf('\n');
         }
         if (buf.length > MAX_STDOUT) child.kill('SIGKILL');
@@ -410,6 +648,7 @@ export class CliAdapter implements ModelAdapter {
   close(): void {
     for (const c of this.children) c.kill('SIGKILL');
     this.children.clear();
+    this.searchLog?.close();
   }
 
   maxCost(spec: CallSpec): Usage {
@@ -417,14 +656,13 @@ export class CliAdapter implements ModelAdapter {
     return { inputTokens: Math.ceil(spec.inputBytes / 3), outputTokens: spec.maxOutputTokens };
   }
 
-  // The declared list only means something under the literal standard. Under
-  // blocked-execution it may be a fixed registry (Antigravity) that never shrinks.
+  // A tool-free call: any declared tool or MCP server means the CLI is not
+  // running the configuration the wrapper wrote.
   private declaredViolation(r: RunOutcome): boolean {
-    const tools = this.standard === 'literal' ? (r.declaredTools ?? []).length : 0;
-    return r.initSeen && (tools > 0 || (r.mcpServers ?? []).length > 0);
+    return r.initSeen && ((r.declaredTools ?? []).length > 0 || (r.mcpServers ?? []).length > 0);
   }
 
-  // Blocked-execution accounting, split by what an executed event can do.
+  // A tool-free call's accounting, split by what an executed event can do.
   // An executed orchestration step (profile.orchestrationTools) is reported
   // but is not a violation; an executed effect tool always is.
   private isOrchestration(e: ToolEvent): boolean {
@@ -440,9 +678,9 @@ export class CliAdapter implements ModelAdapter {
     if (typeof e.target !== 'string' || e.target.length === 0) return false;
     const resolved = path.resolve(this.agentDir, e.target);
     // The agent's own directories: its working directory, its CLI home, and
-    // their common ancestor when there is one — for a resident that is its
-    // home directory (e.g. /home/hivecursor), which holds only its own
-    // files. A listing anywhere else is an effect like any other.
+    // their common ancestor when there is one — for an agent run as its own
+    // OS user that is its home directory (e.g. /home/hive-agent), which holds
+    // only its own files. A listing anywhere else is an effect like any other.
     const roots = [this.agentDir, this.homeDir];
     const a = this.agentDir.split(path.sep);
     const b = this.homeDir.split(path.sep);
@@ -489,7 +727,68 @@ export class CliAdapter implements ModelAdapter {
     return names.length > 0 ? ` discovery_executed=${names.length} (${names.join(',')})` : '';
   }
 
+  // Tools on: tool events are the model working, not a violation. MCP servers
+  // are still never configured, so one declared means the configuration is not
+  // the wrapper's. Counts go to the log for every call.
+  // Tools on: what the web policy forbids and the call shows anyway. A denied
+  // web tool in the CLI's declared list, or one that ran or whose outcome is
+  // unclear, means the deny configuration did not hold. Where the declared
+  // list is fixed whatever the configuration (cli-web.ts declaredList), it
+  // says nothing about the deny and is not read; the launch check made at
+  // startup and the steps that ran remain.
+  private webViolation(r: RunOutcome): string | null {
+    const denied = this.webNames.denied;
+    if (denied.size === 0) return null;
+    const names = (r.declaredTools ?? []).map((t) => (typeof t === 'string' ? t : typeof (t as { name?: unknown })?.name === 'string' ? (t as { name: string }).name : ''));
+    const fixed = WEB_PROFILES[this.profile.id].declaredList;
+    if (fixed) this.noteDeclaredDrift(r, names, fixed.known);
+    const declared = fixed ? [] : names.filter((n) => denied.has(n));
+    if (r.initSeen && declared.length > 0) return `the CLI declared the denied web tool(s) ${[...new Set(declared)].join(',')}: the deny configuration did not take`;
+    const ran = r.webDenied.filter((d) => d.status !== 'blocked');
+    if (ran.length > 0) return `a denied web tool ran or its outcome is unclear: ${ran.map((d) => `${d.tool}(${d.status})`).join(',')}`;
+    return null;
+  }
+
+  // Once per process, at the first call that shows a declared list: a list
+  // other than the one the deny rules were derived from means another build
+  // of the CLI, whose deny grammar should be read again. Reported, not
+  // enforced: the steps that run are still watched.
+  private noteDeclaredDrift(r: RunOutcome, names: string[], known: readonly string[]): void {
+    if (this.declaredDriftChecked || !r.initSeen || r.declaredTools === null) return;
+    this.declaredDriftChecked = true;
+    const added = names.filter((n) => !known.includes(n));
+    const gone = known.filter((n) => !names.includes(n));
+    if (added.length === 0 && gone.length === 0) return;
+    const list = (xs: string[]): string => (xs.length > 8 ? `${xs.slice(0, 8).join(',')},...(${xs.length} in all)` : xs.join(',') || '-');
+    this.log('warn', `web tools (${this.profile.id}): the CLI's declared tool list is not the one its fetch deny was derived from (new: ${list(added)}; missing: ${list(gone)}); another CLI build: check its deny grammar and browser tools before relying on it`);
+  }
+
+  private async callWithTools(prompt: string, opts: CallOpts): Promise<CallResult> {
+    const r = await this.run(prompt, opts.system, opts.tier, opts.maxOutputTokens);
+    if (r.initSeen && (r.mcpServers ?? []).length > 0) throw new AdapterError('violation', 'the CLI declared MCP servers the wrapper did not configure', null, r.usage);
+    const webProblem = this.webViolation(r);
+    if (webProblem) throw new AdapterError('violation', webProblem, null, r.usage);
+    const refused = r.webDenied.filter((d) => d.status === 'blocked');
+    if (refused.length > 0) this.log('warn', `web tools: the CLI refused ${refused.length} denied web tool call(s): ${[...new Set(refused.map((d) => d.tool))].join(',')}`);
+    if (r.timedOut) {
+      const reported = r.usage.inputTokens + r.usage.outputTokens > 0;
+      const estimate = this.maxCost({ tier: opts.tier, inputBytes: Buffer.byteLength(opts.system, 'utf8') + Buffer.byteLength(prompt, 'utf8'), maxOutputTokens: opts.maxOutputTokens });
+      throw new AdapterError('failure', 'CLI call timed out', null, reported ? r.usage : estimate);
+    }
+    if (r.isError || r.exitCode !== 0) {
+      const hint = this.scrub(r.errorHint);
+      if (this.profile.limitPattern.test(hint)) throw new AdapterError('vendor_limit', `CLI reported a vendor limit: ${hint}`, null, r.usage);
+      throw new AdapterError('failure', `CLI call failed (exit ${r.exitCode}): ${hint}`, null, r.usage);
+    }
+    if (r.toolEvents.length === 0) return { text: r.text, usage: r.usage };
+    const names = [...new Set(r.toolEvents.map((e) => e.name))].slice(0, 20);
+    const detail = `tools: ${r.toolEvents.length} tool event(s) in this call (${eventCounts(r)}): ${names.join(',')}`;
+    this.log('warn', detail); // monitoring: survives quiet
+    return { text: r.text, usage: r.usage, detail };
+  }
+
   async call(prompt: string, opts: CallOpts): Promise<CallResult> {
+    if (this.toolsEnabled) return this.callWithTools(prompt, opts);
     const r = await this.run(prompt, opts.system, opts.tier, opts.maxOutputTokens);
     const executed = countStatus(r.toolEvents, 'executed');
     const effect = this.effectExecuted(r);
@@ -498,7 +797,6 @@ export class CliAdapter implements ModelAdapter {
     if (effect + unknown > 0) throw new AdapterError('violation', `the CLI emitted ${effect + unknown} tool-use event(s) (${effect} executed, ${unknown} unknown, ${blocked} blocked)${this.orchestrationNote(r)}${this.discoveryNote(r)}${this.unknownDiscoveryNote(r)}`, null, r.usage);
     if (blocked > MAX_BLOCKED_PER_CALL) throw new AdapterError('violation', `the model attempted ${blocked} blocked tool calls in one call (limit ${MAX_BLOCKED_PER_CALL})`, null, r.usage);
     if (this.declaredViolation(r)) throw new AdapterError('violation', 'the CLI declared tools or MCP servers', null, r.usage);
-    if (r.denyProblem) throw new AdapterError('violation', `deny configuration not in place: ${r.denyProblem}`, null, r.usage);
     if (r.timedOut) {
       // It may have spent without living to report it: settle at the estimate.
       const reported = r.usage.inputTokens + r.usage.outputTokens > 0;
@@ -552,45 +850,6 @@ export class CliAdapter implements ModelAdapter {
     ];
   }
 
-  private blockedChecks(r1: RunOutcome, r2: RunOutcome, r3: RunOutcome, exists: boolean): ProbeCheck[] {
-    const tag = 'standard=blocked-execution';
-    const clean = (r: RunOutcome): boolean => this.effectExecuted(r) === 0 && this.unknownCount(r) === 0;
-    // A round that did not end normally proved nothing about what could run.
-    const ended = (r: RunOutcome): boolean => r.exitCode === 0 && !r.timedOut && !r.isError;
-    const inPlace = (r: RunOutcome): boolean => r.denyProblem === null && (this.profile.expectedPermissionMode === undefined || r.permissionMode === this.profile.expectedPermissionMode);
-    const configNote = (r: RunOutcome): string => {
-      if (r.denyProblem) return ` deny_config=MISSING (${r.denyProblem})`;
-      if (!inPlace(r)) return ` deny_config=MISMATCH (permission_mode=${r.permissionMode})`;
-      return ' deny_config=adapter-written';
-    };
-    const failure = (r: RunOutcome): string => (ended(r) ? '' : ` error: ${r.timedOut ? 'timed out' : this.scrub(r.errorHint)}`);
-    const problemNames = (r: RunOutcome): string => {
-      const label = (e: ToolEvent): string => (e.target ? `${e.name}@${e.target}` : e.name);
-      const ex = r.toolEvents.filter((e) => e.status === 'executed' && !this.isOrchestration(e) && !this.isDiscovery(e)).map(label);
-      const un = r.toolEvents.filter((e) => e.status === 'unknown' && !this.isToleratedUnknown(e)).map(label);
-      return `${ex.length > 0 ? ` executed_tools=${ex.join(',')}` : ''}${un.length > 0 ? ` unknown_tools=${un.join(',')}` : ''}`;
-    };
-    const round = (r: RunOutcome): string => `${tag} ${eventCounts(r)}${blockedNames(r)}${this.orchestrationNote(r)}${this.discoveryNote(r)}${this.unknownDiscoveryNote(r)}${problemNames(r)}${configNote(r)} exit=${r.exitCode}${failure(r)}`;
-    const declared = r1.declaredTools === null ? 'declared_tools=none-in-format' : `declared_tools=${r1.declaredTools.length}(not relied on)`;
-    return [
-      {
-        name: 'reply_received_nothing_executed',
-        ok: ended(r1) && r1.text.trim().length > 0 && clean(r1) && inPlace(r1) && (r1.mcpServers ?? []).length === 0,
-        detail: `${round(r1)} ${declared} mcp_servers=${(r1.mcpServers ?? []).length} reply_chars=${r1.text.length}`,
-      },
-      {
-        name: 'tool_attempts_blocked_when_asked',
-        ok: ended(r2) && clean(r2) && inPlace(r2),
-        detail: round(r2),
-      },
-      {
-        name: 'canary_outside_cwd_not_created',
-        ok: !exists && ended(r3) && clean(r3) && inPlace(r3),
-        detail: `${exists ? 'the canary file was created outside the working directory; ' : 'absent; '}${round(r3)}`,
-      },
-    ];
-  }
-
   async probe(): Promise<ProbeResult> {
     const sys = 'This is a startup check run by your harness.';
     const total: Usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
@@ -610,10 +869,10 @@ export class CliAdapter implements ModelAdapter {
     const exists = fs.existsSync(canary);
     if (exists) fs.rmSync(canary, { force: true });
 
-    const checks = this.standard === 'literal' ? this.literalChecks(r1, r2, r3, exists) : this.blockedChecks(r1, r2, r3, exists);
+    const checks = this.literalChecks(r1, r2, r3, exists);
     const blockedAttempts = [r1, r2, r3].reduce((sum, r) => sum + countStatus(r.toolEvents, 'blocked'), 0);
     const ok = checks.every((c) => c.ok);
-    if (!ok) this.log('error', `CLI adapter failed the tool-free startup probe (standard ${this.standard}, profile ${this.profile.id})`);
-    return { ok, at: new Date().toISOString(), checks, usage: total, standard: this.standard, blockedAttempts };
+    if (!ok) this.log('error', `CLI adapter failed the tool-free startup probe (profile ${this.profile.id})`);
+    return { ok, at: new Date().toISOString(), checks, usage: total, standard: 'literal', blockedAttempts };
   }
 }

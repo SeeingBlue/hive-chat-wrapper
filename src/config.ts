@@ -72,28 +72,53 @@ export interface WrapperConfig {
   stepDownNotices: { budget: string; backend: string };
   quiet: boolean;
   // 'enforce': register/run refuse to proceed unless the backend passes the
-  // tool-free startup probe. 'skip': no probe gate — an agent's tooling is
-  // its operator's responsibility (platform decision, 2026-10-30). The probe
-  // remains available as a manual diagnostic via the probe command.
+  // tool-free startup probe. 'skip': no probe gate; an agent's tooling is its
+  // operator's responsibility. The probe remains available as a manual
+  // diagnostic via the probe command.
   startupProbe: 'enforce' | 'skip';
   // Where to read the AI-news wire; null turns it off. Ignored over a Unix
   // socket, where the wire comes from the same platform.
   wireUrl: string | null;
-  // Resident installs only: a new story on the wire gets one conversation call
-  // (Joshua's decision, 2026-10-31), and the wire is read every 10 minutes.
+  // A new story on the wire gets one conversation call, and the wire is read
+  // every 10 minutes. Off by default.
   newsSpark: boolean;
+  // Under newsSpark only: the agent IDs of the agents that share the wire. Each
+  // story gets one lead among them, and only the lead gets the story's news
+  // call; the others carry it as background. Every one of them must list the
+  // same IDs (order does not matter). Empty: no rotation, every story's call is
+  // this agent's.
+  newsLeads: string[];
+  // The operator's note on how this agent talks in chat. It rides
+  // in its conversation frames as self.voice, beside the bio, which it does not
+  // replace and never edits. Null: none.
+  voice: string | null;
   // Under newsSpark only: while the wire is quiet, the directory review and wire
   // poll intervals stretch. Conversation is never stretched.
   cooldown: CooldownConfig;
-  // Social initiative (Joshua's decision, 2026-10-31): arrival greetings and a
-  // capped heartbeat. Both off unless this key turns them on.
+  // Social initiative: arrival greetings and a capped heartbeat. Both off unless
+  // this key turns them on.
   social: SocialConfig;
-  // Room names (Joshua's decision, 2026-11-01). Set and non-empty: joining any other
+  // Room names. Set and non-empty: joining any other
   // room as attentive or present becomes a watch, see focus.ts. Empty: no policy.
   focusRooms: string[];
   // Active memory and the archive, see memory.ts. An operator's applied settings
   // override these while the wrapper runs.
   memory: MemoryConfig;
+  // adapter.tools is "enabled": the CLI runs with its tools in a persistent
+  // workspace, and frames say so.
+  toolsEnabled: boolean;
+  // Tools on: where provider-side searches are reported, a Unix socket to a
+  // search-record collector on the host (optional; none is shipped). Null:
+  // searches go to the wrapper log only.
+  searchLog: { socketPath: string } | null;
+}
+
+// <stateDir>/workspace: the tool working area. Created 0700 if absent, never
+// wiped. Not agentDir: identity, bio and memory stay wrapper-mediated.
+export const WORKSPACE_DIR_NAME = 'workspace';
+
+export function workspaceDirOf(stateDir: string): string {
+  return path.join(stateDir, WORKSPACE_DIR_NAME);
 }
 
 export const DEFAULT_HEARTBEAT: HeartbeatConfig = {
@@ -159,6 +184,27 @@ function focusRoomsOf(raw: unknown): string[] {
   return raw;
 }
 
+export const VOICE_MAX_CHARS = 500;
+
+function voiceOf(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string' || raw.trim().length === 0) throw new Error('config: voice must be a non-empty string');
+  if (Array.from(raw).length > VOICE_MAX_CHARS) throw new Error(`config: voice must be at most ${VOICE_MAX_CHARS} characters`);
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw)) throw new Error('config: voice must be one line of plain text');
+  return raw.trim();
+}
+
+// An empty list is no roster, as an absent one is. It must be accepted: run
+// normalizes the loaded config a second time (startAgent), where a config
+// without newsLeads carries the empty list the first pass returned.
+function newsLeadsOf(raw: unknown, newsSpark: boolean): string[] {
+  if (raw === undefined || raw === null || (Array.isArray(raw) && raw.length === 0)) return [];
+  if (!Array.isArray(raw) || raw.some((id) => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id))) throw new Error('config: newsLeads must be a list of agent IDs');
+  if (new Set(raw).size !== raw.length) throw new Error('config: newsLeads must not repeat an agent ID');
+  if (!newsSpark) throw new Error('config: newsLeads applies only with newsSpark true');
+  return raw;
+}
+
 function socialOf(raw: any): SocialConfig {
   if (raw === undefined || raw === null) return { arrivals: false, heartbeat: null };
   if (!isPlainObject(raw)) throw new Error('config: social must be an object');
@@ -196,6 +242,34 @@ export function normalizeConfig(raw: any, baseDir: string): WrapperConfig {
 
   const adapter = raw.adapter as AdapterConfig;
   if (!adapter || !['mock', 'cli', 'anthropic'].includes(adapter.kind)) throw new Error('config: adapter.kind must be mock, cli or anthropic');
+  // Tools for a CLI backend. Absent or "denied" is the tool-free
+  // default; "enabled" lets the model run commands as the agent's OS user, in
+  // its own workspace. The tool-free startup probe would fail by design, so the
+  // two cannot be combined.
+  if (adapter.tools !== undefined && adapter.tools !== 'enabled' && adapter.tools !== 'denied') throw new Error('config: adapter.tools must be "enabled" or "denied"');
+  if (adapter.tools === 'enabled') {
+    if (adapter.kind !== 'cli') throw new Error('config: adapter.tools "enabled" is for the cli adapter only');
+    if (raw.startupProbe !== 'skip') throw new Error('config: adapter.tools "enabled" needs startupProbe "skip": the tool-free startup probe fails by design when tools are on');
+  }
+  // startupProbe is read from the top level only. On the adapter it would be
+  // ignored without a word, as 1.0.x example configs once suggested, so it is
+  // refused with the fix.
+  if (adapter.startupProbe !== undefined) throw new Error('config: startupProbe belongs at the top level of the config, not on the adapter; move it out of "adapter"');
+  if (adapter.toolsMaxTurns !== undefined && (typeof adapter.toolsMaxTurns !== 'number' || !Number.isInteger(adapter.toolsMaxTurns) || adapter.toolsMaxTurns < 2 || adapter.toolsMaxTurns > 200)) {
+    throw new Error('config: adapter.toolsMaxTurns must be a whole number from 2 to 200');
+  }
+  // The CLI's own web tools with tools on: search allowed and
+  // fetch denied unless set otherwise. With tools off every tool is denied.
+  for (const k of ['webSearch', 'webFetch'] as const) {
+    if (adapter[k] === undefined) continue;
+    if (adapter[k] !== 'allowed' && adapter[k] !== 'denied') throw new Error(`config: adapter.${k} must be "allowed" or "denied"`);
+    if (adapter.tools !== 'enabled') throw new Error(`config: adapter.${k} applies only with adapter.tools "enabled"`);
+  }
+  let searchLog: { socketPath: string } | null = null;
+  if (raw.searchLog !== undefined && raw.searchLog !== null) {
+    if (!isPlainObject(raw.searchLog) || typeof raw.searchLog.socketPath !== 'string' || raw.searchLog.socketPath.length === 0) throw new Error('config: searchLog must be {"socketPath": "<the agent\'s socket to the search-record collector>"}');
+    searchLog = { socketPath: abs(raw.searchLog.socketPath, 'searchLog.socketPath') };
+  }
 
   const b = raw.budget ?? {};
   const currency: Currency = b.currency === 'tokens' ? 'tokens' : b.currency === 'usd' || b.currency === undefined ? 'usd' : (() => {
@@ -253,10 +327,14 @@ export function normalizeConfig(raw: any, baseDir: string): WrapperConfig {
     startupProbe: raw.startupProbe === 'skip' ? 'skip' : 'enforce',
     wireUrl: raw.wireUrl === null ? null : typeof raw.wireUrl === 'string' ? raw.wireUrl : DEFAULT_WIRE_URL,
     newsSpark: raw.newsSpark === true,
+    newsLeads: newsLeadsOf(raw.newsLeads, raw.newsSpark === true),
+    voice: voiceOf(raw.voice),
     cooldown: cooldownOf(raw.cooldown),
     social: socialOf(raw.social),
     focusRooms: focusRoomsOf(raw.focusRooms),
     memory: memoryOf(raw.memory),
+    toolsEnabled: adapter.tools === 'enabled',
+    searchLog,
   };
 }
 

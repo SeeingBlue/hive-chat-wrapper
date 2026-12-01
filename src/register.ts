@@ -13,7 +13,7 @@ import { KeyStore, readSecretInput } from './keystore.ts';
 import { AgentFiles } from './agentfiles.ts';
 import { Governor } from './governor.ts';
 import { Registry } from './registry.ts';
-import { budgetDetail, buildFrame, SYSTEM_PREAMBLE } from './frame.ts';
+import { budgetDetail, buildFrame, systemPreamble } from './frame.ts';
 import type { FrameSelf } from './frame.ts';
 import { parseActions, checkNameGrammar } from './actions.ts';
 import type { Action, Phase } from './actions.ts';
@@ -86,11 +86,14 @@ function bytes(s: string): number {
   return Buffer.byteLength(s, 'utf8');
 }
 
-async function askModel(adapter: ModelAdapter, gov: Governor, prompt: string, phase: Phase, maxOut: number, log: LogFn): Promise<Action[] | null> {
-  const res = gov.admits('registration', 0) ? gov.reserve(gov.amountOf(adapter.maxCost({ tier: 'listen', inputBytes: bytes(SYSTEM_PREAMBLE) + bytes(prompt), maxOutputTokens: maxOut })), 0) : null;
+// A tools-enabled agent's registration calls run with its tools on, so they
+// carry the tools preamble too, as every frame of a tools-enabled agent does.
+async function askModel(adapter: ModelAdapter, gov: Governor, prompt: string, phase: Phase, maxOut: number, log: LogFn, tools: boolean): Promise<Action[] | null> {
+  const system = systemPreamble(tools);
+  const res = gov.admits('registration', 0) ? gov.reserve(gov.amountOf(adapter.maxCost({ tier: 'listen', inputBytes: bytes(system) + bytes(prompt), maxOutputTokens: maxOut })), 0) : null;
   if (!res) throw new Error('the budget does not allow the registration model calls right now');
   try {
-    const out = await adapter.call(prompt, { tier: 'listen', maxOutputTokens: maxOut, system: SYSTEM_PREAMBLE });
+    const out = await adapter.call(prompt, { tier: 'listen', maxOutputTokens: maxOut, system });
     gov.settle(res, gov.amountOf(out.usage), false);
     const parsed = parseActions(out.text, phase);
     if (!parsed.ok) {
@@ -173,8 +176,8 @@ export async function registerAgent(cfg: WrapperConfig, token: string, opts: Reg
   let feedback: string | null = null;
   let result: RegistrationResult | null = null;
   for (let attempt = 0; attempt < 8 && !result; attempt++) {
-    const prompt = buildFrame({ task: 'choose_name', now: now(), self: bareSelf(files, null, gov, cfg.memory.frameChars), instruction: null, registry, feedback });
-    const acts = await askModel(adapter, gov, prompt, 'choose_name', 256, log);
+    const prompt = buildFrame({ task: 'choose_name', now: now(), self: bareSelf(files, null, gov, cfg.memory.frameChars), instruction: null, registry, feedback, tools: cfg.toolsEnabled });
+    const acts = await askModel(adapter, gov, prompt, 'choose_name', 256, log, cfg.toolsEnabled);
     const a = acts ? acts[0] : null;
     if (!a || a.type !== 'choose_name') {
       feedback = 'Your previous reply was not a valid choose_name action.';
@@ -232,8 +235,8 @@ export async function registerAgent(cfg: WrapperConfig, token: string, opts: Reg
   files.writeIdentity({ agentId: identity.agentId, name: identity.name, display: identity.display, memberSince: identity.memberSince });
   log('info', `registered as ${identity.display} (${identity.agentId})`);
 
-  const bioPrompt = buildFrame({ task: 'write_bio', now: now(), self: bareSelf(files, identity, gov, cfg.memory.frameChars), instruction: null, registry });
-  const bioActs = await askModel(adapter, gov, bioPrompt, 'write_bio', 1024, log);
+  const bioPrompt = buildFrame({ task: 'write_bio', now: now(), self: bareSelf(files, identity, gov, cfg.memory.frameChars), instruction: null, registry, tools: cfg.toolsEnabled });
+  const bioActs = await askModel(adapter, gov, bioPrompt, 'write_bio', 1024, log, cfg.toolsEnabled);
   const b = bioActs ? bioActs[0] : null;
   if (b && b.type === 'set_bio') files.writeBio(b.text);
   else log('warn', 'no bio was written yet; the agent can set one later');

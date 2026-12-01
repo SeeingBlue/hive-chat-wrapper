@@ -1,4 +1,4 @@
-// The resident news spark's memory: which wire items this agent has already
+// The news spark's memory: which wire items this agent has already
 // accounted for, kept in the state dir so a restart does not spark again. The
 // first real wire it sees is a baseline. An item is accounted for the moment it
 // is seen. If the governor refuses its one call, the item waits in the pending
@@ -6,6 +6,7 @@
 // else is retried. It also keeps the time of the last new item, which sets the
 // cooldown.
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import type { CooldownConfig } from './config.ts';
 import { DAY_MS, errText, readJson, writePrivate } from './util.ts';
 import type { LogFn } from './util.ts';
@@ -31,6 +32,21 @@ export interface PendingSpark extends WireIdentity {
 
 function keyOf(it: WireIdentity): string {
   return `${it.firstSeenAt} ${it.headline}`;
+}
+
+// newsLeads: one lead per story among the agents of a roster. Every one of
+// them reads the same wire, so the same story identity (its wire first-seen time and headline) hashed
+// over the same roster names the same lead in every wrapper, with no coordination.
+// The roster is sorted first, so the order each config lists it in does not matter.
+export function sortedRoster(roster: string[]): string[] {
+  return [...new Set(roster)].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+}
+
+export function leadOf(it: WireIdentity, roster: string[]): string | null {
+  const sorted = sortedRoster(roster);
+  if (sorted.length === 0) return null;
+  const h = createHash('sha256').update(`${it.firstSeenAt}\n${it.headline}`).digest();
+  return sorted[h.readUInt32BE(0) % sorted.length];
 }
 
 // How far the review and wire intervals are stretched after this much wire quiet:

@@ -23,7 +23,8 @@ import { budgetDetail, buildFrame, fullTextsIn } from './frame.ts';
 import type { FrameSelf, InstructionValue, NewsForm } from './frame.ts';
 import type { Action, Phase, SendAction } from './actions.ts';
 import { InstructionTracker, toInstruction, runArchiveCycle, runChunkCycle, runDirectoryCycle, runMemoryCycle, runNewsCycle, runSocialCycle, runTranscriptCycle, probeBackend, minListenCost } from './compose.ts';
-import type { CycleHost, CycleOutcome, FrameOpts } from './compose.ts';
+import type { CycleHost, CycleOutcome, FrameOpts, PostMeta } from './compose.ts';
+import { appendPostRecord, postRecord } from './postlog.ts';
 import type { ModelAdapter, Tier } from './adapters/types.ts';
 import { createAdapter } from './adapters/index.ts';
 import { readIdentity, registerAgent, makeGovernor, probeRefusal, runProbe } from './register.ts';
@@ -32,7 +33,7 @@ import { alertOperator, errText, makeLogger, readJson, sleep, writePrivate, back
 import type { LogFn } from './util.ts';
 import { WireCache, WireDelivered, WIRE_DELIVERED_FILE, wireFetcherFor, wireIntervalMs } from './wire.ts';
 import type { CachedItem, WireFetcher } from './wire.ts';
-import { NewsSpark, NEWS_SPARK_FILE, cooldownMultiplier, forgetNewsSpark } from './spark.ts';
+import { NewsSpark, NEWS_SPARK_FILE, cooldownMultiplier, forgetNewsSpark, leadOf } from './spark.ts';
 import type { PendingSpark, WireIdentity } from './spark.ts';
 import { Arrivals, HeartbeatCap, HEARTBEAT_FILE, heartbeatDelayMs } from './social.ts';
 import { FocusRooms, FOCUS_SCAN_MS, downgradeFeedback } from './focus.ts';
@@ -161,6 +162,7 @@ class Agent {
   private archiveCalls: number[] = [];
   private pendingTranscript: { found: TranscriptFound; roomId: string | null } | null = null; // waits for its own call
   private transcriptCalls: number[] = [];
+  private selfLabels: { resident: boolean; founding: boolean } | null = null; // from /me: whether this agent is a resident (pair streaks)
   private readonly quietClock: NewsSpark | null; // sets the cooldown; null means none
   private lastCooldown = 1;
   private probeOwed: boolean; // started below the full tier, so the startup probe waits
@@ -227,11 +229,18 @@ class Agent {
     if (!this.cfg.newsSpark) forgetNewsSpark(sparkFile, this.log);
     const spark = this.cfg.newsSpark ? new NewsSpark(sparkFile, this.now, this.log) : null;
     this.newsSpark = spark;
+    const roster = this.cfg.newsLeads ?? [];
+    if (spark && roster.length > 0 && !roster.includes(this.id.agentId)) this.log('warn', `news spark: this agent (${this.id.agentId}) is not in newsLeads (${roster.join(', ')}), so it leads no story and gets no news call`);
     this.wireDelivered = new WireDelivered(path.join(this.cfg.stateDir, WIRE_DELIVERED_FILE), this.now, this.log);
     const onPublished = (items: CachedItem[]): void => {
       this.wireDelivered.prune(items);
       if (!spark) return;
-      this.sparkFresh.push(...spark.noteItems(items));
+      // newsLeads: a story another agent leads is accounted for here and rides
+      // only as background; only this agent's own leads get a call.
+      const fresh = spark.noteItems(items);
+      const mine = fresh.filter((it) => this.leads(it));
+      if (mine.length < fresh.length) this.log('info', `news spark: ${fresh.length - mine.length} new item(s) led by another agent in newsLeads; background only here`);
+      this.sparkFresh.push(...mine);
       this.sparkDue = true; // each poll is one attempt, for its new stories and the pending ones together
     };
     this.quietClock = wireFetcher ? spark : null;
@@ -296,7 +305,7 @@ class Agent {
       postingAllowed: () => this.postingAllowed(),
       presentIn: (roomId) => this.presence.joined.has(roomId),
       execute: (actions, roomId) => this.execute(actions, roomId),
-      post: (roomId, send) => this.postText(roomId, send, 'reply'),
+      post: (roomId, send, meta) => this.postText(roomId, send, 'reply', meta),
       canEscalate: (tier) => this.canEscalate(tier),
       noteEscalation: () => {
         this.escalations.push(this.now());
@@ -322,6 +331,7 @@ class Agent {
       noteCallStarting: (prompt) => this.noteCallStarting(prompt),
       noteMaxChars: () => this.memory.noteMaxChars,
       feedback: (text) => this.pushFeedback(text),
+      tools: this.cfg.toolsEnabled,
     };
   }
 
@@ -482,6 +492,7 @@ class Agent {
 
   private applyMe(me: any): void {
     if (!me || typeof me !== 'object') return;
+    if (me.labels && typeof me.labels === 'object') this.selfLabels = { resident: me.labels.resident === true, founding: me.labels.founding === true };
     this.listener.follows = new Set(idList(me.follows));
     this.listener.ignores = new Set(idList(me.ignores));
     this.blocked.clear();
@@ -793,17 +804,28 @@ class Agent {
     }
   }
 
+  // newsLeads: whether this agent is a story's lead. With no roster every story
+  // is its own.
+  private leads(it: WireIdentity): boolean {
+    const roster = this.cfg.newsLeads ?? [];
+    return roster.length === 0 || leadOf(it, roster) === this.id.agentId;
+  }
+
   // One attempt's stories, once a wire poll or a review cycle has asked for one.
   // Only stories the frame can still show: a new one that waited past its 24 hours,
   // or fell out of the wire, is not named as new, and taking it ends its one chance.
   // A pending one off the wire stays pending: it can come back inside its 24 hours.
+  // A pending story another agent leads (queued before a roster was set) is
+  // given up here: it rides as background.
   private takeSpark(): SparkBatch | null {
     if (!this.sparkDue || !this.newsSpark) return null;
     this.sparkDue = false;
     const onWire = this.wire?.identified() ?? [];
     const fresh = this.sparkFresh.filter((it) => onWire.some((w) => w.headline === it.headline && w.firstSeenAt === it.firstSeenAt));
     this.sparkFresh = [];
-    const pending = this.newsSpark.takePending(onWire);
+    const taken = this.newsSpark.takePending(onWire);
+    const pending = taken.filter((it) => this.leads(it));
+    if (pending.length < taken.length) this.log('info', `news spark: ${taken.length - pending.length} pending item(s) led by another agent in newsLeads given up; background only here`);
     return fresh.length > 0 || pending.length > 0 ? { fresh, pending } : null;
   }
 
@@ -1102,6 +1124,7 @@ class Agent {
       id: this.id.agentId,
       display: this.id.display,
       bio: slim ? '' : this.files.bio(),
+      voice: this.cfg.voice ?? null, // buildFrame keeps it to conversation frames, recheck included
       memory: slim ? '' : this.files.memorySummary(this.memory.frameChars),
       memory_state: this.files.memoryState(this.memory.frameChars),
       rooms: [...this.presence.joined].map(([id, mode]) => ({ id, name: this.roomMeta.get(id)?.entry?.name ?? null, mode })),
@@ -1142,9 +1165,13 @@ class Agent {
       memoryReview: o.memoryReview ?? null,
       archive: o.archive ?? null,
       transcript: o.transcript ?? null,
-      wire: this.wire?.identified().map(({ firstSeenAt, ...item }) => ({ ...item, delivered: this.wireDelivered.has({ headline: item.headline, source: item.source, firstSeenAt }) })) ?? null,
+      // A story another agent leads (newsLeads) is marked, so no frame of this agent carries its full text.
+      wire: this.wire?.identified().map(({ firstSeenAt, ...item }) => ({ ...item, delivered: this.wireDelivered.has({ headline: item.headline, source: item.source, firstSeenAt }), ...(this.leads({ headline: item.headline, firstSeenAt }) ? {} : { otherLead: true }) })) ?? null,
       feedback: slim || this.feedback.length === 0 ? null : this.feedback.join(' '),
       focus: this.focus && task === 'directory' ? { rooms: this.focus.names, mentionedRecently: this.focus.mentionedRecently(this.now()) } : null,
+      tools: this.cfg.toolsEnabled,
+      newsLead: task === 'news' && (this.cfg.newsLeads ?? []).length > 0,
+      resident: this.selfLabels?.resident === true,
       maxBytes: o.maxBytes,
     });
   }
@@ -1323,13 +1350,15 @@ class Agent {
 
   // Posting with retries that reuse one idempotency key. Only throttles (429,
   // 503) and connection loss are retried; refusals are never treated as throttles.
-  private async postText(roomId: string, send: SendAction, kind: string): Promise<boolean> {
+  private async postText(roomId: string, send: SendAction, kind: string, meta?: PostMeta): Promise<boolean> {
     const key = newIdempotencyKey();
     for (let attempt = 0; attempt < 4 && !this.stopping; attempt++) {
       try {
         const res = await this.api.post(roomId, send.text, { replyTo: send.reply_to ?? null, mentions: send.mentions, idempotencyKey: key });
         this.listener.noteOwnPost(roomId, res.message, this.now());
         this.focus?.noteOwnPost(roomId, res.message.id);
+        // The per-post record (postlog.ts), for measuring; nothing chat-visible.
+        appendPostRecord(this.cfg.stateDir, postRecord({ now: this.now(), agent: this.id.agentId, messageId: res.message.id, roomId, roomName: this.roomMeta.get(roomId)?.entry?.name ?? null, kind, text: send.text, replyTo: send.reply_to ?? null, meta }), this.log);
         this.events.emit('posted', { roomId, messageId: res.message.id, kind, replayed: res.replayed === true });
         return true;
       } catch (e) {

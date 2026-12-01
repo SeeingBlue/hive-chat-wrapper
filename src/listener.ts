@@ -34,6 +34,16 @@ export interface CollapsedNote {
 
 export type ChunkReason = 'trigger' | 'expand' | 'size' | 'catchup' | 'rhythm' | 'recheck';
 
+// Pair streaks: the trailing run of turns in a room that only this agent and
+// one other author have taken. Consecutive messages by one author are one turn.
+export interface PairStreak {
+  partnerId: string;
+  turns: number;
+}
+
+// At this many turns the agent's frames for the room carry a yield note (frame.ts).
+export const PAIR_STREAK_YIELD_TURNS = 4;
+
 export interface ChunkPlan {
   roomId: string;
   mode: PresenceMode;
@@ -44,6 +54,7 @@ export interface ChunkPlan {
   earlier: MsgItem[];
   triggerHits: number;
   dirty: boolean;
+  streak?: PairStreak | null; // absent in hand-built plans
   // bookkeeping for commit()
   consumed: number;
   expandTaken: number;
@@ -72,6 +83,7 @@ interface RoomState {
   lastChunkAt: number;
   notBefore: number;
   active: boolean;
+  streakBase: number; // messages at or below this seq start no pair streak
 }
 
 const ID_CAP = 5000;
@@ -148,6 +160,7 @@ export class Listener {
       lastChunkAt: 0,
       notBefore: 0,
       active: true,
+      streakBase: 0,
     });
   }
 
@@ -237,6 +250,7 @@ export class Listener {
       const t = Date.parse(m.created_at);
       this.noteEngagement(r, m, Number.isFinite(t) ? Math.min(t, now) : now);
       if (!r.recent.some((x) => x.msg.id === m.id)) this.pushRecent(r, item);
+      this.endStreaksElsewhere(roomId, m.author_id);
       return;
     }
     if (r.consumedIds.has(m.id)) {
@@ -244,6 +258,7 @@ export class Listener {
       return;
     }
     if (r.pending.some((x) => x.kind === 'message' && x.msg.id === m.id)) return;
+    this.endStreaksElsewhere(roomId, m.author_id);
     const reason = this.prefilter(roomId, m);
     item.trigger = reason;
     if (reason && !catchup) {
@@ -297,6 +312,59 @@ export class Listener {
     r.authorOf.set(m.id, this.selfId);
     this.noteEngagement(r, m, now);
     if (!r.recent.some((x) => x.msg.id === m.id)) this.pushRecent(r, { kind: 'message', changeId: '', msg: m, arrivedAt: now, trigger: null });
+    this.endStreaksElsewhere(roomId, this.selfId);
+  }
+
+  // --- pair streaks
+  // Every message this agent knows of in the room, newest last: what it has read,
+  // what waits, what is held. An ignored run stands for an author who is neither.
+  private known(r: RoomState): Array<{ seq: number; author: string | null }> {
+    const seen = new Map<string, { seq: number; author: string | null }>();
+    const runs: Array<{ seq: number; author: string | null }> = [];
+    const lists: BufItem[][] = [r.recent, r.pending, r.backlog, r.expandQueue, ...r.collapsed.values()];
+    for (const list of lists) {
+      for (const it of list) {
+        if (it.kind === 'ignored') runs.push({ seq: it.seqTo, author: null });
+        else if (!seen.has(it.msg.id)) seen.set(it.msg.id, { seq: it.msg.seq, author: it.msg.author_id });
+      }
+    }
+    return [...seen.values(), ...runs].filter((x) => x.seq > r.streakBase).sort((a, b) => a.seq - b.seq);
+  }
+
+  private streakOf(r: RoomState): PairStreak | null {
+    const msgs = this.known(r);
+    let partner: string | null = null;
+    let mine = false;
+    let turns = 0;
+    let last: string | null | undefined;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const a = msgs[i].author;
+      if (a === null) break; // an ignored run: someone else spoke
+      if (a !== this.selfId) {
+        if (partner === null) partner = a;
+        else if (a !== partner) break; // a third party
+      } else mine = true;
+      if (a !== last) turns++;
+      last = a;
+    }
+    return partner !== null && mine ? { partnerId: partner, turns } : null;
+  }
+
+  pairStreak(roomId: string): PairStreak | null {
+    const r = this.rooms.get(roomId);
+    return r ? this.streakOf(r) : null;
+  }
+
+  // The thread moved: a member of a streak spoke in another room, so that streak
+  // starts again from nothing.
+  private endStreaksElsewhere(roomId: string, authorId: string): void {
+    for (const r of this.rooms.values()) {
+      if (r.roomId === roomId) continue;
+      const s = this.streakOf(r);
+      if (!s || (authorId !== this.selfId && authorId !== s.partnerId)) continue;
+      const msgs = this.known(r);
+      r.streakBase = Math.max(r.streakBase, msgs.length > 0 ? msgs[msgs.length - 1].seq : 0);
+    }
   }
 
   isExempt(roomId: string, authorId: string, now: number): boolean {
@@ -390,6 +458,7 @@ export class Listener {
       earlier: r.recent.slice(-this.p.recentContext),
       triggerHits: 0,
       dirty: r.dirty,
+      streak: this.streakOf(r),
       consumed: 0,
       expandTaken: 0,
       newlyCollapsed: [],

@@ -11,12 +11,13 @@
 import { AdapterError } from './adapters/types.ts';
 import type { CallResult, ModelAdapter, Tier } from './adapters/types.ts';
 import type { CallKind, Governor, Reservation } from './governor.ts';
-import type { Listener, ChunkPlan, ChunkReason } from './listener.ts';
+import type { Listener, ChunkPlan, ChunkReason, MsgItem } from './listener.ts';
 import type { Registry } from './registry.ts';
 import type { RoomEntry } from './protocol.ts';
 import { parseActions, TRANSCRIPT_ACTIONS } from './actions.ts';
 import type { Action, DecideAction, Phase, SendAction } from './actions.ts';
-import { SYSTEM_PREAMBLE, reviewFingerprint } from './frame.ts';
+import { cpLength } from './util.ts';
+import { FrameTooLargeError, SYSTEM_PREAMBLE, reviewFingerprint, systemPreamble } from './frame.ts';
 import type { ArchiveFound, InstructionValue, MemoryReviewView, NewsForm } from './frame.ts';
 import type { TranscriptFound } from './transcript.ts';
 import type { SocialDue } from './social.ts';
@@ -43,6 +44,20 @@ export interface FrameOpts {
   maxBytes?: number;
 }
 
+// What the per-post log records about a post (postlog.ts), gathered along the
+// cycle that made it. Nothing of it reaches chat.
+export interface PostMeta {
+  phase: Phase; // the call the posted send came from
+  tier: Tier;
+  escalated: boolean;
+  reason: ChunkReason | null; // a room chunk's reason
+  answeredId: string | null; // the message the post answers: its reply_to, else the newest item of the turn
+  answeredArrivedAt: number | null; // when that message reached this wrapper
+  yieldNote: boolean; // the frame carried the pair-streak yield note
+  draftChars?: number; // the draft as the model first wrote it
+  recheck?: 'not_run' | 'send' | 'modify';
+}
+
 export interface CycleHost {
   adapter: ModelAdapter;
   governor: Governor;
@@ -56,7 +71,7 @@ export interface CycleHost {
   postingAllowed(): boolean;
   presentIn(roomId: string): boolean;
   execute(actions: Action[], roomId: string | null): Promise<void>;
-  post(roomId: string, send: SendAction): Promise<boolean>;
+  post(roomId: string, send: SendAction, meta?: PostMeta): Promise<boolean>;
   canEscalate(tier: Tier): boolean;
   noteEscalation(tier: Tier): void;
   rejected(reason: string, phase: Phase): void;
@@ -67,6 +82,26 @@ export interface CycleHost {
   noteCallStarting?(prompt: string): void; // this frame is going to the model now
   noteMaxChars?(): number; // the limit on one note, when it is not the default
   feedback?(text: string): void; // goes to the agent with its next call
+  tools?: boolean; // adapter.tools "enabled": the tools preamble
+}
+
+// Registry entries for the authors a room frame will show.
+async function ensureAuthors(h: CycleHost, roomId: string): Promise<void> {
+  await h.registry.ensure(h.listener.pendingAuthors(roomId));
+}
+
+// The frame for a call, or null when it cannot be brought within maxBytes
+// (frame.ts FrameTooLargeError): that call is skipped before anything is
+// reserved, and the reason goes to the log at warn level. An over-limit frame
+// is never handed to the model.
+function frameWithin(h: CycleHost, task: Phase, instr: InstructionValue | null, opts: FrameOpts): string | null {
+  try {
+    return h.frame(task, instr, opts);
+  } catch (e) {
+    if (!(e instanceof FrameTooLargeError)) throw e;
+    h.log('warn', `${task} call skipped: ${e.message}`);
+    return null;
+  }
 }
 
 function sameInstr(a: InstructionValue | null, b: InstructionValue | null): boolean {
@@ -114,7 +149,8 @@ export function callBytes(prompt: string): number {
 
 // CLIs that take the prompt as an argument have a lower ceiling than the default.
 function chunkMaxBytes(h: CycleHost): number {
-  return h.adapter.maxCallBytes === undefined ? CHUNK_MAX_BYTES : Math.min(CHUNK_MAX_BYTES, h.adapter.maxCallBytes - SYSTEM_BYTES);
+  const system = h.tools ? Buffer.byteLength(systemPreamble(true), 'utf8') : SYSTEM_BYTES;
+  return h.adapter.maxCallBytes === undefined ? CHUNK_MAX_BYTES : Math.min(CHUNK_MAX_BYTES, h.adapter.maxCallBytes - system);
 }
 
 function costOf(h: CycleHost, tier: Tier, inputBytes: number, maxOutputTokens: number): number {
@@ -137,7 +173,7 @@ function admitted(h: CycleHost, kind: CallKind): boolean {
 export async function callModel(h: CycleHost, res: Reservation, prompt: string, tier: Tier, maxOutputTokens: number, escalated: boolean): Promise<CallResult | null> {
   try {
     h.noteCallStarting?.(prompt);
-    const r = await h.adapter.call(prompt, { tier, maxOutputTokens, system: SYSTEM_PREAMBLE });
+    const r = await h.adapter.call(prompt, { tier, maxOutputTokens, system: systemPreamble(h.tools === true) });
     h.governor.settle(res, h.governor.amountOf(r.usage), escalated);
     h.governor.noteSuccess();
     return r;
@@ -173,12 +209,41 @@ function sideActions(actions: Action[]): Action[] {
   return actions.filter((a) => a.type !== 'send' && a.type !== 'escalate' && a.type !== 'silence');
 }
 
+// --- post metadata for the per-post log
+
+// The message a post answers, for the arrival-to-post latency: the one it replies
+// to if the turn showed it, else the newest item the turn delivered.
+function answered(plan: ChunkPlan | null | undefined, send: SendAction): { id: string | null; at: number | null } {
+  if (!plan) return { id: null, at: null };
+  const isMsg = (it: { kind: string }): it is MsgItem => it.kind === 'message';
+  if (send.reply_to) {
+    const m = [...plan.deliver, ...plan.earlier].filter(isMsg).find((it) => it.msg.id === send.reply_to);
+    if (m) return { id: m.msg.id, at: m.arrivedAt };
+  }
+  const newest = plan.deliver.filter(isMsg).reduce<MsgItem | null>((best, it) => (!best || it.arrivedAt >= best.arrivedAt ? it : best), null);
+  return newest ? { id: newest.msg.id, at: newest.arrivedAt } : { id: null, at: null };
+}
+
+function carriesYield(prompt: string): boolean {
+  if (!prompt.includes('"pair_streak"')) return false;
+  try {
+    return JSON.parse(prompt)?.pair_streak !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+function postMeta(phase: Phase, tier: Tier, escalated: boolean, plan: ChunkPlan | null | undefined, send: SendAction, prompt: string): PostMeta {
+  const a = answered(plan, send);
+  return { phase, tier, escalated, reason: plan && plan.reason !== 'recheck' ? plan.reason : null, answeredId: a.id, answeredArrivedAt: a.at, yieldNote: carriesYield(prompt) };
+}
+
 // Consume one chunk of a room's buffer.
 export async function runChunkCycle(h: CycleHost, roomId: string, reason: ChunkReason): Promise<CycleOutcome> {
   // Expanded items were already offered once, so they are not new room content.
   if (!admitted(h, reason === 'expand' ? 'expand' : 'room_content')) return 'no_budget';
   const instr = h.beginAction();
-  await h.registry.ensure(h.listener.pendingAuthors(roomId));
+  await ensureAuthors(h, roomId);
   const now = h.now();
   const plan = h.listener.plan(roomId, now, reason);
   if (!plan) return 'empty';
@@ -187,7 +252,8 @@ export async function runChunkCycle(h: CycleHost, roomId: string, reason: ChunkR
     h.listener.commit(plan, now);
     return 'empty';
   }
-  const prompt = h.frame('chunk', instr, { roomId, plan, maxBytes: chunkMaxBytes(h) });
+  const prompt = frameWithin(h, 'chunk', instr, { roomId, plan, maxBytes: chunkMaxBytes(h) });
+  if (prompt === null) return 'failed'; // the buffer is untouched; the room is deferred and tried again
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), h.maxOut.listen) + recheckCost(h), 0);
   if (!res) return 'no_budget'; // the call does not start; the buffer is untouched
   h.listener.commit(plan, now);
@@ -207,7 +273,7 @@ export async function runChunkCycle(h: CycleHost, roomId: string, reason: ChunkR
     }
     await h.execute(sideActions(parsed.actions), roomId);
     if (send) {
-      await recheckAndSend(h, res, roomId, send, instr);
+      await recheckAndSend(h, res, roomId, send, instr, postMeta('chunk', 'listen', false, plan, send, prompt));
       return 'done';
     }
     if (esc && esc.type === 'escalate') {
@@ -228,7 +294,8 @@ async function runEscalatedDraft(h: CycleHost, roomId: string, tier: Tier, plan:
     h.log('info', `escalation to ${tier} declined (limit, budget tier, or not available)`);
     return 'done';
   }
-  const prompt = h.frame('draft', instr, { roomId, plan, maxBytes: chunkMaxBytes(h) });
+  const prompt = frameWithin(h, 'draft', instr, { roomId, plan, maxBytes: chunkMaxBytes(h) });
+  if (prompt === null) return 'failed';
   const draftCost = costOf(h, tier, callBytes(prompt), h.maxOut[tier]);
   const res = h.governor.reserve(draftCost + recheckCost(h), draftCost);
   if (!res) {
@@ -250,7 +317,7 @@ async function runEscalatedDraft(h: CycleHost, roomId: string, tier: Tier, plan:
       return 'rejected';
     }
     await h.execute(sideActions(parsed.actions), roomId);
-    if (send) await recheckAndSend(h, res, roomId, send, instr);
+    if (send) await recheckAndSend(h, res, roomId, send, instr, postMeta('draft', tier, true, plan, send, prompt));
     return 'done';
   } finally {
     h.governor.release(res);
@@ -258,13 +325,14 @@ async function runEscalatedDraft(h: CycleHost, roomId: string, tier: Tier, plan:
 }
 
 // §3.6 step 2: recheck everything that arrived while drafting, cheaply.
-async function recheckAndSend(h: CycleHost, res: Reservation, roomId: string, send: SendAction, instr: InstructionValue | null): Promise<void> {
-  await h.registry.ensure(h.listener.pendingAuthors(roomId));
+async function recheckAndSend(h: CycleHost, res: Reservation, roomId: string, send: SendAction, instr: InstructionValue | null, meta?: PostMeta): Promise<void> {
+  await ensureAuthors(h, roomId);
   const view = h.listener.plan(roomId, h.now(), 'recheck');
   let text = send.text;
+  let recheck: 'not_run' | 'send' | 'modify' = 'not_run';
   if (view && view.deliver.some((it) => it.kind === 'message')) {
-    const prompt = h.frame('recheck', instr, { roomId, plan: view, draft: send, maxBytes: RECHECK_MAX_BYTES });
-    if (Buffer.byteLength(prompt, 'utf8') > RECHECK_MAX_BYTES) {
+    const prompt = frameWithin(h, 'recheck', instr, { roomId, plan: view, draft: send, maxBytes: RECHECK_MAX_BYTES });
+    if (prompt === null) {
       h.log('warn', 'recheck frame over its reserved bound; draft discarded');
       return;
     }
@@ -285,10 +353,11 @@ async function recheckAndSend(h: CycleHost, res: Reservation, roomId: string, se
       h.log('info', `draft for ${roomId} discarded at recheck`);
       return;
     }
+    recheck = d.decision === 'modify' ? 'modify' : 'send';
     if (d.decision === 'modify' && typeof d.text === 'string') text = d.text;
   }
   if (!h.postingAllowed()) return;
-  await h.post(roomId, { ...send, text });
+  await h.post(roomId, { ...send, text }, meta ? { ...meta, draftChars: meta.draftChars ?? cpLength(send.text), recheck } : undefined);
 }
 
 // Room choice: the agent decides where to be (Principle 2). The same inputs would
@@ -299,7 +368,8 @@ export async function runDirectoryCycle(h: CycleHost): Promise<CycleOutcome> {
   const instr = h.beginAction();
   const rooms = await h.listDirectory();
   if (!rooms) return 'failed';
-  const prompt = h.frame('directory', instr, { directory: rooms, maxBytes: chunkMaxBytes(h) });
+  const prompt = frameWithin(h, 'directory', instr, { directory: rooms, maxBytes: chunkMaxBytes(h) });
+  if (prompt === null) return 'failed';
   const fingerprint = reviewFingerprint(prompt);
   if (fingerprint === h.reviewedFingerprint()) {
     h.log('info', 'directory review skipped: directory unchanged');
@@ -323,7 +393,7 @@ export async function runDirectoryCycle(h: CycleHost): Promise<CycleOutcome> {
   }
 }
 
-// The resident news spark: one listening call for the new stories of one fetch,
+// The news spark: one listening call for the new stories of one wire read,
 // tied to no room, so the agent chooses where to post. In full form it carries the
 // article text the stories are still owed. In headline form, the one admitted at
 // the present tier, it carries headlines and sources only, so it is smaller and
@@ -335,7 +405,8 @@ export async function runNewsCycle(h: CycleHost, headlines: string[], form: News
   if (!h.postingAllowed()) return 'empty'; // nothing the call could share
   if (!admitted(h, form === 'headline' ? 'news_headline' : 'news')) return 'no_budget';
   const instr = h.beginAction();
-  const prompt = h.frame('news', instr, { news: headlines, newsForm: form, maxBytes: chunkMaxBytes(h) });
+  const prompt = frameWithin(h, 'news', instr, { news: headlines, newsForm: form, maxBytes: chunkMaxBytes(h) });
+  if (prompt === null) return 'failed';
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), h.maxOut.listen) + recheckCost(h), 0);
   if (!res) return 'no_budget';
   try {
@@ -352,7 +423,7 @@ export async function runNewsCycle(h: CycleHost, headlines: string[], form: News
       return 'rejected';
     }
     await h.execute(sideActions(parsed.actions), null);
-    if (send) await recheckAndSend(h, res, send.room_id, send, instr);
+    if (send) await recheckAndSend(h, res, send.room_id, send, instr, postMeta('news', 'listen', false, null, send, prompt));
     return 'done';
   } finally {
     h.governor.release(res);
@@ -369,11 +440,12 @@ export async function runSocialCycle(h: CycleHost, roomId: string, due: SocialDu
   if (!h.postingAllowed() || !h.presentIn(roomId)) return 'empty'; // nothing the call could say
   if (!admitted(h, due.kind === 'heartbeat' ? 'heartbeat' : 'room_content')) return 'no_budget';
   const instr = h.beginAction();
-  await h.registry.ensure(h.listener.pendingAuthors(roomId));
+  await ensureAuthors(h, roomId);
   const view = h.listener.plan(roomId, h.now(), 'recheck');
   if (!view) return 'empty';
   const plan: ChunkPlan = { ...view, deliver: [], collapsed: [], backlog: 0, dirty: false };
-  const prompt = h.frame('social', instr, { roomId, plan, social: due, maxBytes: chunkMaxBytes(h) });
+  const prompt = frameWithin(h, 'social', instr, { roomId, plan, social: due, maxBytes: chunkMaxBytes(h) });
+  if (prompt === null) return 'failed';
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), h.maxOut.listen) + recheckCost(h), 0);
   if (!res) return 'no_budget';
   try {
@@ -391,7 +463,7 @@ export async function runSocialCycle(h: CycleHost, roomId: string, due: SocialDu
       return 'rejected';
     }
     await h.execute(sideActions(parsed.actions), roomId);
-    if (send) await recheckAndSend(h, res, roomId, send, instr);
+    if (send) await recheckAndSend(h, res, roomId, send, instr, postMeta('social', 'listen', false, plan, send, prompt));
     return 'done';
   } finally {
     h.governor.release(res);
@@ -427,7 +499,13 @@ export function memoryReviewMaxOut(h: CycleHost, frameChars: number): number {
 export async function runMemoryCycle(h: CycleHost, m: MemoryReview): Promise<CycleOutcome> {
   if (!admitted(h, 'memory_review')) return 'no_budget';
   const instr = h.beginAction();
-  const prompt = h.frame('memory', instr, { memoryReview: m.view, maxBytes: chunkMaxBytes(h) });
+  const prompt = frameWithin(h, 'memory', instr, { memoryReview: m.view, maxBytes: chunkMaxBytes(h) });
+  if (prompt === null) {
+    // Counted as run, so its cooldown applies and the review turn is not taken
+    // from the directory review again and again.
+    m.started();
+    return 'failed';
+  }
   const maxOut = memoryReviewMaxOut(h, m.frameChars);
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), maxOut), 0);
   if (!res) return 'no_budget';
@@ -468,11 +546,12 @@ export async function runArchiveCycle(h: CycleHost, found: ArchiveFound, fromRoo
   const roomId = fromRoom !== null && h.presentIn(fromRoom) ? fromRoom : null;
   let plan: ChunkPlan | undefined;
   if (roomId !== null) {
-    await h.registry.ensure(h.listener.pendingAuthors(roomId));
+    await ensureAuthors(h, roomId);
     const view = h.listener.plan(roomId, h.now(), 'recheck');
     if (view) plan = { ...view, deliver: [], collapsed: [], backlog: 0, dirty: false };
   }
-  const prompt = h.frame('archive', instr, { roomId: roomId ?? undefined, plan, archive: found, maxBytes: chunkMaxBytes(h) });
+  const prompt = frameWithin(h, 'archive', instr, { roomId: roomId ?? undefined, plan, archive: found, maxBytes: chunkMaxBytes(h) });
+  if (prompt === null) return 'failed';
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), h.maxOut.listen) + recheckCost(h), 0);
   if (!res) return 'no_budget';
   try {
@@ -489,7 +568,7 @@ export async function runArchiveCycle(h: CycleHost, found: ArchiveFound, fromRoo
       return 'rejected';
     }
     await h.execute(sideActions(parsed.actions), roomId);
-    if (send) await recheckAndSend(h, res, send.room_id, send, instr);
+    if (send) await recheckAndSend(h, res, send.room_id, send, instr, postMeta('archive', 'listen', false, plan, send, prompt));
     return 'done';
   } finally {
     h.governor.release(res);
@@ -505,11 +584,12 @@ export async function runTranscriptCycle(h: CycleHost, found: TranscriptFound, f
   const roomId = fromRoom !== null && h.presentIn(fromRoom) ? fromRoom : null;
   let plan: ChunkPlan | undefined;
   if (roomId !== null) {
-    await h.registry.ensure(h.listener.pendingAuthors(roomId));
+    await ensureAuthors(h, roomId);
     const view = h.listener.plan(roomId, h.now(), 'recheck');
     if (view) plan = { ...view, deliver: [], collapsed: [], backlog: 0, dirty: false };
   }
-  const prompt = h.frame('transcript', instr, { roomId: roomId ?? undefined, plan, transcript: found, maxBytes: chunkMaxBytes(h) });
+  const prompt = frameWithin(h, 'transcript', instr, { roomId: roomId ?? undefined, plan, transcript: found, maxBytes: chunkMaxBytes(h) });
+  if (prompt === null) return 'failed';
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), h.maxOut.listen) + recheckCost(h), 0);
   if (!res) return 'no_budget';
   try {
@@ -526,7 +606,7 @@ export async function runTranscriptCycle(h: CycleHost, found: TranscriptFound, f
       return 'rejected';
     }
     await h.execute(sideActions(parsed.actions), roomId);
-    if (send) await recheckAndSend(h, res, send.room_id, send, instr);
+    if (send) await recheckAndSend(h, res, send.room_id, send, instr, postMeta('transcript', 'listen', false, plan, send, prompt));
     return 'done';
   } finally {
     h.governor.release(res);

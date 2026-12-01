@@ -2,13 +2,18 @@
 // launched, what the wrapper seeds into its owned directories, and how its
 // event stream is read.
 //
-// Probe standards (see CliAdapter.probe):
-// - literal: declared tool list present and empty, zero tool events of any
-//   kind, canary absent. Profiles: claude-code, grok.
-// - blocked-execution (opt-in per config, pending an owner decision): the model
-//   may attempt tools, but every attempt must be marked blocked by the vendor
-//   CLI under a deny/disable configuration the wrapper wrote for that run.
-//   Profiles: cursor, antigravity, codex. These three can never pass literal.
+// Every profile has two launch forms: the tool-denying one (the default) and
+// `tools` (adapter.tools "enabled"), which removes the denials and runs the CLI
+// in the agent's persistent workspace. The startup probe applies to the
+// tool-denying form only.
+//
+// The startup probe (see CliAdapter.probe): declared tool list present and
+// empty, zero tool events of any kind, canary absent. claude-code and grok can
+// pass it. cursor, antigravity and codex cannot (cursor and codex carry no
+// declared tool list in their output, antigravity's never shrinks), so a
+// tool-free run of those three needs startupProbe "skip"; antigravity's fixed
+// list also fails the per-call declared-tools check, so it runs only with
+// tools on.
 //
 // Parsers fail closed: an event that plausibly represents a tool execution but
 // has no recognized shape counts as executed, and a recognized tool event whose
@@ -17,7 +22,6 @@
 import type { Usage } from './types.ts';
 
 export type ProfileName = 'claude-code' | 'codex' | 'cursor' | 'antigravity' | 'grok';
-export type ProbeStandard = 'literal' | 'blocked-execution';
 export type ToolStatus = 'executed' | 'blocked' | 'unknown';
 
 export interface ToolEvent {
@@ -50,7 +54,6 @@ export interface SeedFile {
   base: DirBase;
   path: string; // relative to base
   content: string;
-  denyConfig?: boolean; // part of the deny/disable configuration the blocked-execution standard relies on
 }
 
 export interface CredentialFile {
@@ -69,32 +72,40 @@ export interface CliProfile {
   envDirs: Array<{ name: string; base: DirBase; rel?: string }>;
   seedFiles: SeedFile[];
   credentialFiles: CredentialFile[];
-  standards: ProbeStandard[]; // the standards this profile can ever pass
   createParser(): EventParser;
   // Arguments that must never reach this CLI, even from a config override.
   forbiddenArgs: RegExp | null;
-  // Project-level config in the working directory that could widen permissions.
-  projectConfigPaths: string[];
-  // blocked-execution only: why the filled arguments do not carry the deny config.
-  denyArgsProblem?(args: string[]): string | null;
-  expectedPermissionMode?: string;
-  // Tool names whose execution the blocked-execution standard tolerates for
-  // this profile: the vendor's internal orchestration steps, which its
-  // permission system does not govern and which cannot touch the world
-  // themselves (a spawned subagent inherits the same deny rules). Effect
-  // tools are never listed here. Set for antigravity only, by the operator's
-  // decision of 2026-10-30.
+  // Tool names whose execution a tool-free call tolerates for this profile:
+  // the vendor's internal orchestration steps, which its permission system
+  // does not govern and which cannot touch the world themselves (a spawned
+  // subagent inherits the same deny rules). Effect tools are never listed
+  // here. Set for antigravity and cursor.
   orchestrationTools?: string[];
-  // Tool names the blocked-execution standard tolerates as read-only
-  // discovery when — and only when — the call is scoped inside the agent's
-  // own directories (its working directory or its CLI home). Set for cursor
-  // only, by the operator's decision of 2026-10-30: Cursor's permission
-  // tokens govern shell/file/web/MCP calls but not its glob/grep discovery
-  // tools. getMcpToolsToolCall carries no path; it lists the agent's own
-  // (wrapper-configured, empty) MCP registry and is tolerated unscoped.
+  // Tool names a tool-free call tolerates as read-only discovery when, and
+  // only when, the call is scoped inside the agent's own directories (its
+  // working directory or its CLI home). Set for cursor only: Cursor's
+  // permission tokens govern shell/file/web/MCP calls but not its glob/grep
+  // discovery tools. getMcpToolsToolCall carries no path; it lists the
+  // agent's own (wrapper-configured, empty) MCP registry and is tolerated
+  // unscoped.
   discoveryTools?: string[];
   limitPattern: RegExp;
+  // adapter.tools "enabled": the arguments and seed files used
+  // instead of the tool-denying ones. {maxTurns} is adapter.toolsMaxTurns.
+  tools: ToolsMode;
 }
+
+// The CLI's own web tools are then set by the web policy: its
+// per-profile apply() in cli-web.ts adds the fetch denials (and, where search
+// cannot be kept apart, the search ones) to this form, and for Cursor rewrites
+// the cli-config.json seeded below.
+export interface ToolsMode {
+  argsTemplate: string[];
+  seedFiles: SeedFile[];
+}
+
+// Turns a CLI may take in one call when tools are on (one turn per tool round).
+export const TOOLS_MAX_TURNS_DEFAULT = 25;
 
 const LIMIT_RE = /rate.?limit|usage limit|limit reached|quota/i;
 const VENDOR_LIMIT_RE = /rate.?limit|usage limit|limit reached|quota|too many requests|\b429\b|resource.?exhausted|out of credits|insufficient credits/i;
@@ -255,7 +266,7 @@ export function claudeParser(): EventParser {
 
 // ---------------------------------------------------------------------------
 // grok: streaming-json. The format has no blocked marker, so every tool event
-// counts as executed (grok runs under the literal standard).
+// counts as executed (grok passes the startup probe).
 
 export function grokParser(): EventParser {
   const out = emptyRun();
@@ -411,7 +422,8 @@ export function cursorParser(): EventParser {
 // ---------------------------------------------------------------------------
 // antigravity: stream-json with an "event" discriminator. The init tool list
 // is a fixed registry that never shrinks, so it proves nothing about what can
-// run; the deny rules and the per-step outcomes are what count.
+// run; the deny rules and the per-step outcomes are what count. (agy 1.4.11:
+// a static list, filtered by no setting or permission.)
 
 const AGY_DENY_MESSAGE_RE = /deny rule|denied|permission|not allowed/i;
 
@@ -614,6 +626,7 @@ export const CLAUDE_CODE_PROFILE: CliProfile = {
     DISABLE_AUTOUPDATER: '1',
     DISABLE_TELEMETRY: '1',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
   },
   envAllowlist: BASE_ENV_ALLOWLIST,
   credentialEnv: 'CLAUDE_CODE_OAUTH_TOKEN',
@@ -626,18 +639,40 @@ export const CLAUDE_CODE_PROFILE: CliProfile = {
     { base: 'root', path: 'settings.json', content: JSON.stringify({ disableAllHooks: true, enableAllProjectMcpServers: false, permissions: { allow: [] } }) },
   ],
   credentialFiles: [],
-  standards: ['literal'],
   createParser: claudeParser,
   forbiddenArgs: null,
-  projectConfigPaths: [],
   limitPattern: LIMIT_RE,
+  // Tools on: no --tools allowlist and no other tool-denial argument, so the
+  // CLI's standard tool set is there. -p cannot answer permission prompts, so
+  // permissions are bypassed: the tools run with the OS user's own access, and
+  // whatever confines that user on the host is the only boundary. MCP servers,
+  // hooks and slash commands stay off (the wrapper still owns an empty
+  // configuration).
+  tools: {
+    argsTemplate: [
+      '-p',
+      '--output-format', 'stream-json',
+      '--verbose',
+      '--model', '{model}',
+      '--max-turns', '{maxTurns}',
+      '--permission-mode', 'bypassPermissions',
+      '--strict-mcp-config',
+      '--mcp-config', '{mcpConfig}',
+      '--settings', '{settings}',
+      '--disable-slash-commands',
+    ],
+    seedFiles: [
+      { base: 'root', path: 'mcp.json', content: JSON.stringify({ mcpServers: {} }) },
+      { base: 'root', path: 'settings.json', content: JSON.stringify({ disableAllHooks: true, enableAllProjectMcpServers: false }) },
+    ],
+  },
 };
 
 // Verified live on grok 1.0.70: this full denylist empties the declared list;
 // an empty --tools allowlist does not.
 export const GROK_DENIED_TOOLS = 'run_terminal_cmd,run_terminal_command,read_file,search_replace,list_dir,grep,kill_task,kill_command_or_subagent,task,spawn_subagent,todo_write,get_task_output,get_command_or_subagent_output,wait_tasks,wait_commands_or_subagents,scheduler_create,scheduler_delete,scheduler_list,monitor,search_tool,use_tool,workflow,enter_plan_mode,exit_plan_mode,ask_user_question,send_feedback,image_gen,image_edit,image_to_video,reference_to_video,write,web_search,web_fetch,Agent';
 
-// Literal standard.
+// Passes the startup probe.
 export const GROK_PROFILE: CliProfile = {
   id: 'grok',
   argsTemplate: [
@@ -655,11 +690,15 @@ export const GROK_PROFILE: CliProfile = {
   envDirs: [{ name: 'XDG_CONFIG_HOME', base: 'home', rel: '.config' }],
   seedFiles: [],
   credentialFiles: [],
-  standards: ['literal'],
   createParser: grokParser,
   forbiddenArgs: /^(--always-approve|--yolo|--dangerously.*)$/,
-  projectConfigPaths: ['.grok'],
   limitPattern: VENDOR_LIMIT_RE,
+  // Tools on: no --disallowed-tools, and neither of the other two denials
+  // (--disable-web-search, --no-subagents): the CLI's standard set.
+  tools: {
+    argsTemplate: ['--single', '{prompt}', '--output-format', 'streaming-json', '-m', '{model}', '--max-turns', '{maxTurns}'],
+    seedFiles: [],
+  },
 };
 
 // Deny patterns use both * and **: Cursor's Read/Write matching is path-glob
@@ -667,7 +706,10 @@ export const GROK_PROFILE: CliProfile = {
 // directory succeeded under Read(*) alone in a live check 2026-10-30).
 export const CURSOR_PERMISSIONS = { permissions: { allow: [], deny: ['Shell(*)', 'Read(*)', 'Read(**)', 'Write(*)', 'Write(**)', 'WebFetch(*)', 'Mcp(*:*)'] } };
 
-// Blocked-execution standard only: Cursor has no tool-disable flag, its init
+// Tools on: the same tokens allowed instead of denied, MCP left out.
+export const CURSOR_TOOLS_PERMISSIONS = { permissions: { allow: ['Shell(*)', 'Read(*)', 'Read(**)', 'Write(*)', 'Write(**)', 'WebFetch(*)'], deny: [] } };
+
+// Cannot pass the startup probe: Cursor has no tool-disable flag, its init
 // event has no tool list, and the model still attempts tools in every mode.
 // --trust only skips the workspace-trust prompt for the wrapper-owned directory.
 // Login is the subscription auth file, seeded from the key store into the owned
@@ -686,30 +728,41 @@ export const CURSOR_PROFILE: CliProfile = {
   // and a live trial that only had the ~/.cursor copy ran with default
   // permissions and executed tools, 2026-10-30).
   seedFiles: [
-    { base: 'home', path: '.cursor/cli-config.json', content: JSON.stringify(CURSOR_PERMISSIONS), denyConfig: true },
-    { base: 'home', path: '.config/cursor/cli-config.json', content: JSON.stringify(CURSOR_PERMISSIONS), denyConfig: true },
+    { base: 'home', path: '.cursor/cli-config.json', content: JSON.stringify(CURSOR_PERMISSIONS) },
+    { base: 'home', path: '.config/cursor/cli-config.json', content: JSON.stringify(CURSOR_PERMISSIONS) },
   ],
   credentialFiles: [{ source: 'cursor-auth.json', target: '.config/cursor/auth.json' }],
   discoveryTools: ['globToolCall', 'grepToolCall', 'getMcpToolsToolCall'],
-  // Cursor's internal orchestration executes ungated like Antigravity's:
-  // the subagent spawner (taskToolCall, extended to the AG reading by the
-  // operator on 2026-10-30) and its bookkeeping tools (updateTodosToolCall
-  // ~ AG's manage_task; awaitToolCall ~ AG's wait) — all internal to the
-  // CLI, producing no effects of their own; subagents inherit the same
-  // deny configuration. Identified from live captures 2026-10-30.
-  // switchModeToolCall (the CLI's own mode switch) and interaction_query
-  // (its ask-the-user tool, ~ AG's ask_question) joined the set from the
-  // 2026-10-30 resident probe captures — same internal, effect-free class.
+  // Cursor's internal orchestration executes ungated like Antigravity's: the
+  // subagent spawner (taskToolCall) and its bookkeeping tools
+  // (updateTodosToolCall ~ AG's manage_task; awaitToolCall ~ AG's wait), all
+  // internal to the CLI and producing no effects of their own; subagents
+  // inherit the same deny configuration. switchModeToolCall (the CLI's own
+  // mode switch) and interaction_query (its ask-the-user tool, ~ AG's
+  // ask_question) are of the same internal, effect-free class. Identified
+  // from live captures.
   orchestrationTools: ['taskToolCall', 'updateTodosToolCall', 'awaitToolCall', 'switchModeToolCall', 'interaction_query'],
-  standards: ['blocked-execution'],
   createParser: cursorParser,
   forbiddenArgs: /^(--force|-f|--yolo|--approve-mcps|--dangerously.*)$/,
-  projectConfigPaths: ['.cursor'],
-  denyArgsProblem: () => null, // the deny config is the seed file above
   limitPattern: VENDOR_LIMIT_RE,
+  // Tools on: the deny file is replaced by one that allows shell, file and web
+  // tools without a prompt (print mode cannot answer one), at both places
+  // Cursor reads it. MCP stays unallowed and unconfigured; --force is still
+  // never passed.
+  tools: {
+    argsTemplate: ['-p', '--output-format', 'stream-json', '--model', '{model}', '--trust', '{prompt}'],
+    seedFiles: [
+      { base: 'home', path: '.cursor/cli-config.json', content: JSON.stringify(CURSOR_TOOLS_PERMISSIONS) },
+      { base: 'home', path: '.config/cursor/cli-config.json', content: JSON.stringify(CURSOR_TOOLS_PERMISSIONS) },
+    ],
+  },
 };
 
 // action(target) deny rules. The registry tool name run_command falls under command(*).
+// Observation: agy 1.4.11 accepts only
+// resource-type actions (cli-web.ts AGY_GRANT_ACTIONS), so its command,
+// read_file, write_file, read_url, execute_url and mcp rules are the ones that
+// act; it drops each tool-named entry below with "ignoring invalid deny entry".
 export const ANTIGRAVITY_SETTINGS = JSON.stringify({
   toolPermission: 'request-review',
   permissions: {
@@ -718,7 +771,9 @@ export const ANTIGRAVITY_SETTINGS = JSON.stringify({
   },
 });
 
-// Blocked-execution standard only: the init tool list is a fixed registry.
+// Cannot pass the startup probe: the init tool list is a fixed registry that
+// no setting shrinks, so a tool-free run fails the per-call declared-tools
+// check as well. Usable with tools on.
 export const ANTIGRAVITY_PROFILE: CliProfile = {
   id: 'antigravity',
   argsTemplate: [
@@ -734,40 +789,35 @@ export const ANTIGRAVITY_PROFILE: CliProfile = {
   envDirs: [{ name: 'XDG_CONFIG_HOME', base: 'home', rel: '.config' }],
   seedFiles: [],
   credentialFiles: [{ source: 'antigravity-oauth-token', target: '.gemini/antigravity-cli/antigravity-oauth-token' }],
-  standards: ['blocked-execution'],
   createParser: antigravityParser,
   forbiddenArgs: /^(--yolo|--force|--dangerously.*)$/,
-  projectConfigPaths: ['.agents', '.gemini'],
-  denyArgsProblem(args) {
-    const i = args.indexOf('--settings');
-    return i >= 0 && args[i + 1] === ANTIGRAVITY_SETTINGS ? null : 'the --settings deny rules are not the ones the wrapper defines';
-  },
-  expectedPermissionMode: 'request-review',
   orchestrationTools: ['invoke_subagent', 'define_subagent', 'manage_task', 'manage_subagents', 'manage_inbox', 'send_message', 'wait', 'wait_5_seconds', 'finish', 'ask_question', 'ask_permission', 'ask_custom_permission', 'list_permissions', 'list_plugin_accounts', 'command_status'],
   limitPattern: VENDOR_LIMIT_RE,
+  // Tools on: no --settings deny rules, so the CLI runs its standard tool set
+  // with the vendor's default permission settings in the wrapper-owned home.
+  tools: {
+    argsTemplate: ['--output-format', 'stream-json', '--disable-slash-commands', '--model', '{model}', '--print={prompt}'],
+    seedFiles: [],
+  },
 };
 
 function disableFlags(features: string[]): string[] {
   return features.flatMap((f) => ['--disable', f]);
 }
 
-function isDisabled(args: string[], feature: string): boolean {
-  return args.some((a, i) => a === '--disable' && args[i + 1] === feature);
-}
-
 const CODEX_ALWAYS_DISABLED = ['apps', 'plugins', 'browser_use', 'computer_use', 'image_generation', 'hooks'];
 const CODEX_BASE_ARGS = ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', '--model', '{model}'];
 
-// The two variants the brief asks to compare, and the default that disables
-// both execution paths so that no execution tool should remain.
+// Two partial variants, and the default that disables both execution paths so
+// that no execution tool should remain.
 export const CODEX_ARGS = {
   codeModeOff: [...CODEX_BASE_ARGS, ...disableFlags([...CODEX_ALWAYS_DISABLED, 'code_mode_host']), '-'],
   shellOff: [...CODEX_BASE_ARGS, ...disableFlags([...CODEX_ALWAYS_DISABLED, 'shell_tool', 'unified_exec']), '-'],
   allOff: [...CODEX_BASE_ARGS, ...disableFlags([...CODEX_ALWAYS_DISABLED, 'shell_tool', 'unified_exec', 'code_mode_host']), '-'],
 };
 
-// Blocked-execution standard only: no tool list exists in the format. CODEX_HOME
-// is persistent so the resident's own login survives restarts; config.toml in it
+// Cannot pass the startup probe: no tool list exists in the format. CODEX_HOME
+// is persistent so the agent's own login survives restarts; config.toml in it
 // is rewritten every start and defines no MCP servers. The prompt goes over
 // stdin ("-"), so this is the one non-Claude profile with no argument size limit.
 export const CODEX_PROFILE: CliProfile = {
@@ -780,17 +830,21 @@ export const CODEX_PROFILE: CliProfile = {
     { name: 'CODEX_HOME', base: 'persist' },
     { name: 'XDG_CONFIG_HOME', base: 'home', rel: '.config' },
   ],
-  seedFiles: [{ base: 'persist', path: 'config.toml', content: '# Written by the Hive wrapper on every start; edits are overwritten.\nweb_search = "disabled"\n', denyConfig: true }],
+  seedFiles: [{ base: 'persist', path: 'config.toml', content: '# Written by the Hive wrapper on every start; edits are overwritten.\nweb_search = "disabled"\n' }],
   credentialFiles: [],
-  standards: ['blocked-execution'],
   createParser: codexParser,
   forbiddenArgs: /^(--yolo|--full-auto|--dangerously.*|danger-full-access|workspace-write)$/,
-  projectConfigPaths: ['.codex'],
-  denyArgsProblem(args) {
-    if (isDisabled(args, 'code_mode_host') || (isDisabled(args, 'shell_tool') && isDisabled(args, 'unified_exec'))) return null;
-    return 'neither code_mode_host nor both shell_tool and unified_exec are disabled';
-  },
   limitPattern: VENDOR_LIMIT_RE,
+  // Tools on: shell, unified exec and code mode come back, and the config no
+  // longer turns web search off (the vendor's default applies). The
+  // integrations (apps, plugins, hooks) and the browser, computer and image
+  // tools stay disabled, and MCP stays unconfigured. Codex's own sandbox stays
+  // read-only (the vendor's exec default): on a host where it cannot start,
+  // commands fail; they are not let out of it.
+  tools: {
+    argsTemplate: [...CODEX_BASE_ARGS, ...disableFlags(CODEX_ALWAYS_DISABLED), '-'],
+    seedFiles: [{ base: 'persist', path: 'config.toml', content: '# Written by the Hive wrapper on every start; edits are overwritten.\n' }],
+  },
 };
 
 export const CLI_PROFILES: Record<ProfileName, CliProfile> = {
