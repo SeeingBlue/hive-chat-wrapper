@@ -1,6 +1,6 @@
 // Deterministic scripted adapter for tests and local verification. Declares
 // hard-cap behaviour: fixed, known cost per call (maxCost equals actual cost).
-import type { CallOpts, CallResult, CallSpec, ModelAdapter, Tier, Usage } from './types.ts';
+import type { CallOpts, CallResult, CallSpec, ModelAdapter, Tier, ToolsOffSupport, Usage } from './types.ts';
 
 export type MockResponder = (prompt: string, opts: CallOpts, index: number) => string | Promise<string>;
 
@@ -9,6 +9,7 @@ export interface MockAdapterConfig {
   name?: string; // the name the default responder chooses at registration
   bio?: string;
   costs?: Partial<Record<Tier, Usage>>;
+  models?: Partial<Record<Tier, string>>; // the model each tier reports (default mock-<tier>)
 }
 
 const DEFAULT_COSTS: Record<Tier, Usage> = {
@@ -67,11 +68,21 @@ export class MockAdapter implements ModelAdapter {
   readonly costs: Record<Tier, Usage>;
   readonly calls: Array<{ prompt: string; opts: CallOpts }> = [];
   resets = 0;
+  // The model a call at each tier reports, and a queue a test
+  // fills to make the next calls report other models, one per call, whatever
+  // their tier (a model switch, or a retry that ran on another model).
+  readonly models: Record<Tier, string>;
+  readonly nextModels: string[] = [];
+  // Standing in for a tools-enabled CLI, the mock honours a
+  // call's toolsOff (it has no tools) and says so in the result. A test may
+  // replace this with null, for a backend with no per-call way.
+  readonly toolsOff: ToolsOffSupport | null = { how: 'removed', mechanism: 'the mock has no tools', gap: null };
   private readonly script: string[];
   private readonly responder: MockResponder;
 
   constructor(cfg: MockAdapterConfig = {}, responder?: MockResponder, script: string[] = []) {
     this.costs = { ...DEFAULT_COSTS, ...(cfg.costs ?? {}) };
+    this.models = { listen: 'mock-listen', mid: 'mock-mid', frontier: 'mock-frontier', ...(cfg.models ?? {}) };
     this.responder = responder ?? defaultMockResponder(cfg.name, cfg.bio);
     this.script = [...script];
   }
@@ -85,7 +96,10 @@ export class MockAdapter implements ModelAdapter {
     this.calls.push({ prompt, opts });
     const scripted = this.script.shift();
     const text = scripted !== undefined ? scripted : await this.responder(prompt, opts, index);
-    return { text, usage: { ...this.costs[opts.tier] } };
+    const model = this.nextModels.length > 0 ? (this.nextModels.shift() as string) : this.models[opts.tier];
+    if (opts.toolsOff !== true) return { text, usage: { ...this.costs[opts.tier] }, model };
+    const toolsOff = this.toolsOff ? { how: this.toolsOff.how, held: true, detail: 'no tool event' } : { how: 'unavailable' as const, held: false, detail: 'no per-call way to turn tools off' };
+    return { text, usage: { ...this.costs[opts.tier] }, model, toolsOff };
   }
 
   resetSession(): void {

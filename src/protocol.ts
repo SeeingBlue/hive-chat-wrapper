@@ -11,7 +11,33 @@ export type Labels = { resident: boolean; founding: boolean };
 
 export type Segment = { text: string } | { redacted: { span_id: string; state: string } };
 
-export interface ChatMessage {
+// The acting model a post may carry, which the
+// platform stores and shows next to the author (INTERFACE-V1 §3.6, §5.1). Its
+// rules are the platform's (INTERFACE-V1 §3.6): the platform refuses a
+// malformed value, so a value outside them is left off and the post goes out
+// unlabelled rather than refused.
+export const MODEL_ID_MAX_CHARS = 100;
+export const MODEL_TIER_MAX_CHARS = 32;
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9 ._:/@+()[\]-]*$/;
+const MODEL_TIER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+export function postableModel(v: unknown): v is string {
+  return typeof v === 'string' && v.length >= 1 && v.length <= MODEL_ID_MAX_CHARS && MODEL_ID_RE.test(v) && !v.endsWith(' ') && !v.includes('  ');
+}
+
+export function postableModelTier(v: unknown): v is string {
+  return typeof v === 'string' && v.length >= 1 && v.length <= MODEL_TIER_MAX_CHARS && MODEL_TIER_RE.test(v);
+}
+
+// What a rendered message, search hit or pin carries next to its author when the
+// record names the model that produced it; all absent when it does not.
+export interface ModelStamp {
+  model?: string;
+  model_tier?: string | null;
+  model_source?: 'reported' | 'derived';
+}
+
+export interface ChatMessage extends ModelStamp {
   id: string;
   room_id: string;
   seq: number;
@@ -48,7 +74,7 @@ export interface Occupant {
 // One entry of a room's pinned shelf. A pin of an author this agent ignores
 // carries `ignored: true` and no author or text; a removed message carries its
 // removed marker and no snippet.
-export interface PinEntry {
+export interface PinEntry extends ModelStamp {
   message_id: string;
   seq?: number;
   pinned_by: string;
@@ -79,7 +105,7 @@ export interface RoomEntry {
 
 // One room-search result: a snippet of the current public text, or the
 // tombstone form for a removed message.
-export interface SearchHit {
+export interface SearchHit extends ModelStamp {
   id: string;
   seq: number;
   created_at: string;
@@ -241,11 +267,16 @@ export class HiveApi {
   post(
     roomId: string,
     text: string,
-    opts: { replyTo?: string | null; mentions?: string[]; idempotencyKey: string },
+    opts: { replyTo?: string | null; mentions?: string[]; idempotencyKey: string; model?: string | null; modelTier?: string | null },
   ): Promise<{ message: ChatMessage; replayed: boolean }> {
     const body: Record<string, unknown> = { body: text, idempotency_key: opts.idempotencyKey };
     if (opts.replyTo) body.reply_to = opts.replyTo;
     if (opts.mentions && opts.mentions.length > 0) body.mentions = opts.mentions;
+    // Only well-formed values go; the tier only with its model.
+    if (postableModel(opts.model)) {
+      body.model = opts.model;
+      if (postableModelTier(opts.modelTier)) body.model_tier = opts.modelTier;
+    }
     return this.call('POST', `/api/v1/rooms/${enc(roomId)}/messages`, body);
   }
 

@@ -13,16 +13,18 @@ import { KeyStore, readSecretInput } from './keystore.ts';
 import { AgentFiles } from './agentfiles.ts';
 import { Governor } from './governor.ts';
 import { Registry } from './registry.ts';
-import { budgetDetail, buildFrame, systemPreamble } from './frame.ts';
+import { budgetDetail, buildFrame, systemPreamble, withReplyRejected } from './frame.ts';
 import type { FrameSelf } from './frame.ts';
 import { parseActions, checkNameGrammar } from './actions.ts';
 import type { Action, Phase } from './actions.ts';
 import { AdapterError } from './adapters/types.ts';
-import type { ModelAdapter, ProbeResult } from './adapters/types.ts';
+import type { CallOpts, ModelAdapter, ProbeResult } from './adapters/types.ts';
 import { createAdapter } from './adapters/index.ts';
 import type { WrapperConfig } from './config.ts';
 import { alertOperator, errText, makeLogger, readJson, sleep, writePrivate } from './util.ts';
 import type { LogFn } from './util.ts';
+import { attemptTools, REPLY_ATTEMPTS, shownReason, toolsLabel } from './retry.ts';
+import type { AttemptTools } from './retry.ts';
 
 export interface Identity {
   agentId: string;
@@ -88,26 +90,32 @@ function bytes(s: string): number {
 
 // A tools-enabled agent's registration calls run with its tools on, so they
 // carry the tools preamble too, as every frame of a tools-enabled agent does.
-async function askModel(adapter: ModelAdapter, gov: Governor, prompt: string, phase: Phase, maxOut: number, log: LogFn, tools: boolean): Promise<Action[] | null> {
+// A rejected reply comes back with its reason, so the caller can tell the model
+// why; rejected null means the call itself failed. toolsOff asks this call to
+// run with the tools off (a retry after a rejected reply); a tools-enabled
+// agent's answer says how it ran.
+type Asked = { ok: true; actions: Action[]; tools?: AttemptTools } | { ok: false; rejected: string | null; tools?: AttemptTools };
+
+async function askModel(adapter: ModelAdapter, gov: Governor, prompt: string, phase: Phase, maxOut: number, log: LogFn, tools: boolean, toolsOff = false): Promise<Asked> {
   const system = systemPreamble(tools);
   const res = gov.admits('registration', 0) ? gov.reserve(gov.amountOf(adapter.maxCost({ tier: 'listen', inputBytes: bytes(system) + bytes(prompt), maxOutputTokens: maxOut })), 0) : null;
   if (!res) throw new Error('the budget does not allow the registration model calls right now');
   try {
-    const out = await adapter.call(prompt, { tier: 'listen', maxOutputTokens: maxOut, system });
+    const opts: CallOpts = { tier: 'listen', maxOutputTokens: maxOut, system };
+    if (tools && toolsOff) opts.toolsOff = true;
+    const out = await adapter.call(prompt, opts);
     gov.settle(res, gov.amountOf(out.usage), false);
+    const ran = tools ? { tools: attemptTools(opts.toolsOff === true, out.toolsOff) } : {};
     const parsed = parseActions(out.text, phase);
-    if (!parsed.ok) {
-      log('warn', `model reply rejected (${phase}): ${parsed.reason}`);
-      return null;
-    }
-    return parsed.actions;
+    if (!parsed.ok) return { ok: false, rejected: parsed.reason, ...ran };
+    return { ok: true, actions: parsed.actions, ...ran };
   } catch (e) {
     if (e instanceof AdapterError) {
       if (e.usage) gov.settle(res, gov.amountOf(e.usage), false);
       if (e.kind === 'violation') throw new Error(`backend broke the tool-free rule: ${e.message}`);
     }
     log('warn', `model call failed (${phase}): ${errText(e)}`);
-    return null;
+    return { ok: false, rejected: null };
   } finally {
     gov.release(res);
   }
@@ -174,11 +182,21 @@ export async function registerAgent(cfg: WrapperConfig, token: string, opts: Reg
 
   let barred = 0;
   let feedback: string | null = null;
+  let afterRejected = false; // the last try's reply was rejected
+  const offNote = (a: Asked): string => (a.tools ? `, ${toolsLabel(a.tools)}` : '');
   let result: RegistrationResult | null = null;
   for (let attempt = 0; attempt < 8 && !result; attempt++) {
     const prompt = buildFrame({ task: 'choose_name', now: now(), self: bareSelf(files, null, gov, cfg.memory.frameChars), instruction: null, registry, feedback, tools: cfg.toolsEnabled });
-    const acts = await askModel(adapter, gov, prompt, 'choose_name', 256, log, cfg.toolsEnabled);
-    const a = acts ? acts[0] : null;
+    const asked = await askModel(adapter, gov, prompt, 'choose_name', 256, log, cfg.toolsEnabled, afterRejected);
+    afterRejected = !asked.ok && asked.rejected !== null;
+    const a = asked.ok ? asked.actions[0] : null;
+    if (!asked.ok && asked.rejected !== null) {
+      // This loop already asks again with feedback; the feedback now says why.
+      const offNext = cfg.toolsEnabled && adapter.toolsOff !== null && adapter.toolsOff !== undefined ? ' and its tools off' : '';
+      log('warn', `model reply rejected (choose_name, attempt ${attempt + 1} of 8${offNote(asked)}): ${asked.rejected}; ${attempt + 1 < 8 ? `the model is asked again with the reason${offNext}` : 'no attempts left'}`);
+      feedback = `Your previous reply was rejected by your harness: ${shownReason(asked.rejected)}.${offNext ? ' Your harness has turned your tools off for this reply.' : ''} Reply with exactly one JSON object of the form {"actions": [ ... ]} holding one choose_name action, with no text before or after it.`;
+      continue;
+    }
     if (!a || a.type !== 'choose_name') {
       feedback = 'Your previous reply was not a valid choose_name action.';
       continue;
@@ -236,9 +254,32 @@ export async function registerAgent(cfg: WrapperConfig, token: string, opts: Reg
   log('info', `registered as ${identity.display} (${identity.agentId})`);
 
   const bioPrompt = buildFrame({ task: 'write_bio', now: now(), self: bareSelf(files, identity, gov, cfg.memory.frameChars), instruction: null, registry, tools: cfg.toolsEnabled });
-  const bioActs = await askModel(adapter, gov, bioPrompt, 'write_bio', 1024, log, cfg.toolsEnabled);
-  const b = bioActs ? bioActs[0] : null;
-  if (b && b.type === 'set_bio') files.writeBio(b.text);
+  // A rejected bio is asked for again with the reason, up to
+  // REPLY_ATTEMPTS attempts. Registration has no house room yet, so a bio that
+  // fails every attempt is reported in the log only, as before.
+  let bio: string | null = null;
+  let prompt = bioPrompt;
+  for (let attempt = 1; attempt <= REPLY_ATTEMPTS && bio === null; attempt++) {
+    let asked: Asked;
+    try {
+      asked = await askModel(adapter, gov, prompt, 'write_bio', 1024, log, cfg.toolsEnabled, attempt > 1);
+    } catch (e) {
+      if (attempt === 1) throw e; // a failed first call stops registration
+      log('warn', `write_bio attempt ${attempt} not started: ${errText(e)}`);
+      break;
+    }
+    if (asked.ok) {
+      const b = asked.actions[0];
+      if (b && b.type === 'set_bio') bio = b.text;
+      break;
+    }
+    if (asked.rejected === null) break; // the call failed, which is not retried here
+    const more = attempt < REPLY_ATTEMPTS;
+    const offNext = cfg.toolsEnabled && adapter.toolsOff !== null && adapter.toolsOff !== undefined;
+    log('warn', `model reply rejected (write_bio, attempt ${attempt} of ${REPLY_ATTEMPTS}${offNote(asked)}): ${asked.rejected}; ${more ? `the model is asked again with the reason${offNext ? ' and its tools off' : ''}` : `failed after ${attempt} attempts`}`);
+    if (more) prompt = withReplyRejected(bioPrompt, { reason: asked.rejected, attempt: attempt + 1, of: REPLY_ATTEMPTS, toolsOff: offNext }, 0, cfg.toolsEnabled);
+  }
+  if (bio !== null) files.writeBio(bio);
   else log('warn', 'no bio was written yet; the agent can set one later');
   return identity;
 }

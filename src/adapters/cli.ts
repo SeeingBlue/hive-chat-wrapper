@@ -45,10 +45,10 @@ import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { AdapterError } from './types.ts';
-import type { CallOpts, CallResult, CallSpec, ModelAdapter, ProbeCheck, ProbeResult, Tier, Usage } from './types.ts';
+import { AdapterError, callTimeoutMs } from './types.ts';
+import type { CallOpts, CallResult, CallSpec, ModelAdapter, ProbeCheck, ProbeResult, Tier, ToolsOffResult, ToolsOffSupport, Usage } from './types.ts';
 import { CLAUDE_CODE_PROFILE, CLI_PROFILES, TOOLS_MAX_TURNS_DEFAULT } from './cli-profiles.ts';
-import type { CliProfile, CredentialFile, DirBase, ParsedRun, ProfileName, SeedFile, ToolEvent, ToolStatus } from './cli-profiles.ts';
+import type { CliProfile, CredentialFile, DirBase, ParsedRun, ProfileName, SeedFile, ToolEvent, ToolsOffMode, ToolStatus } from './cli-profiles.ts';
 import { DEFAULT_WEB_POLICY, deniedWebTools, effectiveWebPolicy, parseWebSetting, searchWebTools, WEB_PROFILES } from './cli-web.ts';
 import type { SearchSeenEvent, WebPolicy, WebWatcher } from './cli-web.ts';
 import { commandLineLength, envValue, resolveWindowsCommand, WINDOWS_COMMAND_LINE_MAX } from './windows-command.ts';
@@ -118,6 +118,14 @@ interface RunOutcome extends ParsedRun {
   timedOut: boolean;
   webDenied: Array<{ tool: string; status: ToolStatus }>; // tools on: sightings of denied web tools
   searches: number; // tools on: provider-side searches seen in this call
+  denyProblem: string | null; // a tools-off call: what was wrong with its own deny configuration
+  launchedModel: string | null; // the model this run was launched with; null when the launch arguments name none
+}
+
+// The model a run ran on, as the CallResult reports it.
+function modelOf(r: RunOutcome): { model?: string } {
+  const m = r.model ?? r.launchedModel;
+  return m ? { model: m } : {};
 }
 
 // Replaces a file atomically with new bytes, mode 0600: a temporary file
@@ -156,6 +164,29 @@ function blockedNames(r: RunOutcome): string {
   return names.length > 0 ? ` blocked_tools=${names.join(',')}` : '';
 }
 
+// A vendor may normalize its own JSON config on startup (Cursor rewrites
+// cli-config.json, adding fields, on every run). For a JSON deny config the
+// safety property is not byte equality but this: every deny rule the wrapper
+// wrote is still present, and no allow rule exists that the wrapper did not
+// write. Tool events are still read from the call itself, so a rewrite that
+// actually widened behavior would show there too.
+function jsonDenyIntact(expectedRaw: string, currentRaw: string): boolean {
+  try {
+    const expected = JSON.parse(expectedRaw);
+    const current = JSON.parse(currentRaw);
+    const eDeny = expected?.permissions?.deny;
+    const cDeny = current?.permissions?.deny;
+    const eAllow = expected?.permissions?.allow ?? [];
+    const cAllow = current?.permissions?.allow ?? [];
+    if (!Array.isArray(eDeny) || !Array.isArray(cDeny) || !Array.isArray(eAllow) || !Array.isArray(cAllow)) return false;
+    const cDenySet = new Set(cDeny);
+    const eAllowSet = new Set(eAllow);
+    return eDeny.every((r: unknown) => cDenySet.has(r)) && cAllow.every((r: unknown) => eAllowSet.has(r));
+  } catch {
+    return false;
+  }
+}
+
 export class CliAdapter implements ModelAdapter {
   readonly name = 'cli';
   readonly hardCap = false;
@@ -186,6 +217,12 @@ export class CliAdapter implements ModelAdapter {
   private readonly webEnv: Record<string, string>;
   private readonly webNames: { search: Set<string>; denied: Set<string> };
   private readonly searchLog: SearchSink | null;
+  // One call with the tools off (profile.toolsOff), for the
+  // retries of a rejected reply. Tools on only; null without a tools-off form.
+  readonly toolsOff: ToolsOffSupport | null | undefined;
+  private readonly offLaunch: ToolsOffMode | null;
+  private readonly toolsOffDir: string;
+  private readonly offDenyFiles = new Map<string, string>();
   private calls = 0;
   private declaredDriftChecked = false;
 
@@ -216,7 +253,10 @@ export class CliAdapter implements ModelAdapter {
       launch = WEB_PROFILES[profile.id].apply(web, launch);
     }
     const args = cfg.argsTemplate ?? (tools ? launch.argsTemplate : profile.argsTemplate);
-    const banned = profile.forbiddenArgs ? args.find((a) => profile.forbiddenArgs?.test(a)) : undefined;
+    // An operator's argsTemplate replaces the launch
+    // arguments, and the wrapper has no tool-denying form of its own for them.
+    const offLaunch = tools && !cfg.argsTemplate ? profile.toolsOff : null;
+    const banned = profile.forbiddenArgs ? [...args, ...(offLaunch?.argsTemplate ?? [])].find((a) => profile.forbiddenArgs?.test(a)) : undefined;
     if (banned !== undefined) throw new Error(`cli adapter: argument ${banned} is never allowed for profile ${profile.id}`);
     // A deny carried only by the arguments must be in the ones that will run
     // (an operator's argsTemplate replaces the wrapper's).
@@ -233,8 +273,10 @@ export class CliAdapter implements ModelAdapter {
     this.webEnv = tools ? launch.extraEnv : {};
     this.webNames = web ? { search: searchWebTools(profile.id, web), denied: deniedWebTools(profile.id, web) } : { search: new Set(), denied: new Set() };
     this.searchLog = tools ? (ctx.searchLog ?? null) : null;
+    this.offLaunch = offLaunch;
+    this.toolsOff = tools ? (offLaunch ? { how: offLaunch.how, mechanism: offLaunch.mechanism, gap: offLaunch.gap } : null) : undefined;
     this.tiers = (['listen', 'mid', 'frontier'] as Tier[]).filter((t) => typeof cfg.models[t] === 'string');
-    if (args.some((a) => a.includes('{prompt}') || a.includes('{system}'))) this.maxCallBytes = ARG_DELIVERY_MAX_CALL_BYTES;
+    if ([...args, ...(offLaunch?.argsTemplate ?? [])].some((a) => a.includes('{prompt}') || a.includes('{system}'))) this.maxCallBytes = ARG_DELIVERY_MAX_CALL_BYTES;
     this.agentDir = ctx.agentDir;
     this.workspaceDir = tools ? path.join(ctx.stateDir, WORKSPACE_DIR) : null;
     this.cwd = this.workspaceDir ?? ctx.agentDir;
@@ -245,6 +287,7 @@ export class CliAdapter implements ModelAdapter {
     this.persistDir = path.join(this.root, 'persist'); // never wiped
     this.mcpConfig = path.join(this.root, 'mcp.json');
     this.settings = path.join(this.root, 'settings.json');
+    this.toolsOffDir = path.join(this.root, 'tools-off');
     this.credential = ctx.credential;
     this.log = log;
     this.prepareEmptyConfig();
@@ -258,6 +301,15 @@ export class CliAdapter implements ModelAdapter {
       if (w.declaredList && this.webNames.denied.size > 0) this.log('warn', `web tools (${profile.id}): ${w.declaredList.fixed}`);
       if (cfg.argsTemplate) this.log('warn', `web tools (${profile.id}): adapter.argsTemplate replaces the launch arguments, so the web policy's own arguments are not applied; its settings files and the per-call checks still are`);
     }
+    if (tools) {
+      if (offLaunch) {
+        this.log('info', `retries with tools off (${profile.id}): ${offLaunch.mechanism}`);
+        const kind = offLaunch.how === 'removed' ? 'tools removed, with this gap' : "tools are refused by the CLI's rules, not removed";
+        if (offLaunch.gap) this.log('warn', `retries with tools off (${profile.id}): ${kind}: ${offLaunch.gap}`);
+      } else {
+        this.log('warn', `retries with tools off (${profile.id}): not available, because adapter.argsTemplate replaces the launch arguments; a rejected reply is retried with tools as configured`);
+      }
+    }
     if (isWindows()) {
       // Searched on PATH as the CLI will see it, or on the wrapper's own PATH
       // if the configured allowlist drops it.
@@ -267,7 +319,9 @@ export class CliAdapter implements ModelAdapter {
       const t = this.target;
       this.log('info', t.via ? `${cfg.command} is the npm shim ${t.via}; starting ${[t.file, ...t.prefixArgs].join(' ')} directly, never through cmd.exe` : `${cfg.command} resolves to ${t.file}`);
       if (this.maxCallBytes !== undefined) {
-        const fixed = Math.max(...this.tiers.map((tier) => commandLineLength(t.file, [...t.prefixArgs, ...args.map((a) => this.fill(a, tier, 1, { prompt: '', system: '' }))])));
+        // The tools-off form's fixed arguments count too: a retry must fit as well.
+        const forms = offLaunch ? [args, offLaunch.argsTemplate] : [args];
+        const fixed = Math.max(...forms.flatMap((form) => this.tiers.map((tier) => commandLineLength(t.file, [...t.prefixArgs, ...form.map((a) => this.fill(a, tier, 1, { prompt: '', system: '' }))]))));
         this.maxCallBytes = Math.max(0, Math.floor((WINDOWS_COMMAND_LINE_MAX - fixed - WINDOWS_COMMAND_LINE_MARGIN) / 2));
       }
     } else {
@@ -276,7 +330,7 @@ export class CliAdapter implements ModelAdapter {
   }
 
   private baseDir(base: DirBase): string {
-    return { root: this.root, config: this.configDir, home: this.homeDir, persist: this.persistDir }[base];
+    return { root: this.root, config: this.configDir, home: this.homeDir, persist: this.persistDir, toolsOff: this.toolsOffDir }[base];
   }
 
   // Fresh, empty configuration on every start. Only directories carrying the
@@ -308,6 +362,24 @@ export class CliAdapter implements ModelAdapter {
       if (target === base || !isInside(target, base)) throw new Error(`cli adapter: seed path ${seed.path} is outside its owned directory`);
       ensurePrivateDir(path.dirname(target));
       writePrivate(target, seed.content);
+    }
+    // The tools-off form's own files, emptied and written
+    // again at every start like the config and home, apart from both.
+    if (this.offLaunch && this.offLaunch.seedFiles.length > 0) {
+      const d = this.toolsOffDir;
+      if (fs.existsSync(d)) {
+        if (!fs.existsSync(path.join(d, OWNED_MARKER))) throw new Error(`cli adapter: ${d} exists but was not created by the wrapper; refusing to touch it`);
+        fs.rmSync(d, { recursive: true, force: true });
+      }
+      ensurePrivateDir(d);
+      fs.writeFileSync(path.join(d, OWNED_MARKER), '', { mode: 0o600 });
+      for (const seed of this.offLaunch.seedFiles) {
+        const target = path.resolve(d, seed.path);
+        if (seed.base !== 'toolsOff' || target === d || !isInside(target, d)) throw new Error(`cli adapter: tools-off seed path ${seed.path} is outside its owned directory`);
+        ensurePrivateDir(path.dirname(target));
+        writePrivate(target, seed.content);
+        if (seed.denyConfig) this.offDenyFiles.set(target, seed.content);
+      }
     }
     const copied: Array<CredentialFile & { sha256: string }> = [];
     for (const f of credentialFiles) {
@@ -454,10 +526,15 @@ export class CliAdapter implements ModelAdapter {
     this.log('info', `credential seed ${f.source} refreshed from the owned home`);
   }
 
+  // The model a call at this tier is launched with.
+  private modelFor(tier: Tier): string {
+    return this.cfg.models[tier] ?? (this.cfg.models.listen as string);
+  }
+
   // Single pass, so a value (chat text in {prompt}) is never itself expanded.
   private fill(s: string, tier: Tier, maxOut: number, text?: { prompt: string; system: string }): string {
     const values: Record<string, string> = {
-      model: this.cfg.models[tier] ?? (this.cfg.models.listen as string),
+      model: this.modelFor(tier),
       mcpConfig: this.mcpConfig,
       settings: this.settings,
       maxOutputTokens: String(maxOut),
@@ -472,7 +549,8 @@ export class CliAdapter implements ModelAdapter {
     return s.replace(/\{(model|prompt|system|mcpConfig|settings|maxOutputTokens|configDir|homeDir|maxTurns)\}/g, (m, k: string) => values[k] ?? m);
   }
 
-  private env(tier: Tier, maxOut: number): Record<string, string> {
+  // off: a tools-off call, whose own switches replace the web policy's.
+  private env(tier: Tier, maxOut: number, off: ToolsOffMode | null = null): Record<string, string> {
     const env: Record<string, string> = {};
     for (const k of this.cfg.envAllowlist ?? this.profile.envAllowlist) {
       const v = process.env[k];
@@ -496,7 +574,11 @@ export class CliAdapter implements ModelAdapter {
     for (const d of this.profile.envDirs) env[d.name] = d.rel ? path.join(this.baseDir(d.base), d.rel) : this.baseDir(d.base);
     for (const [k, v] of Object.entries(this.cfg.extraEnv ?? this.profile.extraEnv)) env[k] = this.fill(v, tier, maxOut);
     // The web policy's switches win over the operator's extraEnv.
-    for (const [k, v] of Object.entries(this.webEnv)) env[k] = v;
+    if (!off) for (const [k, v] of Object.entries(this.webEnv)) env[k] = v;
+    else {
+      for (const d of off.envDirs) env[d.name] = path.join(this.toolsOffDir, d.rel);
+      for (const [k, v] of Object.entries(off.extraEnv)) env[k] = v;
+    }
     const credEnv = this.cfg.credentialEnv === undefined ? this.profile.credentialEnv : this.cfg.credentialEnv;
     if (credEnv && this.credential) env[credEnv] = this.credential;
     return env;
@@ -505,6 +587,40 @@ export class CliAdapter implements ModelAdapter {
   private scrub(s: string): string {
     const out = this.credential ? s.replaceAll(this.credential, '[secret]') : s;
     return redactSecrets(out);
+  }
+
+  // A tools-off call rests on configuration the adapter itself wrote for it:
+  // its deny files unchanged, its arguments carrying the deny flags, and no
+  // project-level config in the working directory to widen them.
+  private denyFilesProblem(files: Map<string, string>): string | null {
+    for (const [file, content] of files) {
+      let current: string | null = null;
+      try {
+        current = fs.readFileSync(file, 'utf8');
+      } catch {
+        // reported below as a missing file
+      }
+      if (current !== content && !(current !== null && jsonDenyIntact(content, current))) return `the deny config ${path.basename(file)} is not what the wrapper wrote`;
+    }
+    return null;
+  }
+
+  private projectConfigProblem(): string | null {
+    for (const p of this.profile.projectConfigPaths) {
+      if (fs.existsSync(path.join(this.agentDir, p))) return `project config ${p} exists in the working directory`;
+    }
+    return null;
+  }
+
+  // What is wrong with a tools-off call's own configuration, checked before and
+  // after it. A profile whose form removes the tools carries them in its
+  // arguments, which are constants.
+  private toolsOffProblem(args: string[]): string | null {
+    const off = this.offLaunch;
+    if (!off) return 'this adapter has no tools-off form';
+    const files = this.denyFilesProblem(this.offDenyFiles) ?? this.projectConfigProblem();
+    if (files) return files;
+    return off.how === 'denied' && this.profile.denyArgsProblem ? this.profile.denyArgsProblem(args) : null;
   }
 
   // Tools on: the profile's web watcher for one call. Each search is logged
@@ -531,9 +647,15 @@ export class CliAdapter implements ModelAdapter {
     );
   }
 
-  private run(prompt: string, system: string, tier: Tier, maxOut: number): Promise<RunOutcome> {
+  // toolsOff: launch this one call in the profile's tools-off form:
+  // its arguments, its environment, and the agent's files directory to work in.
+  // timeoutMs: the call's own time limit, where longer than the standard one.
+  private run(prompt: string, system: string, tier: Tier, maxOut: number, toolsOff = false, timeoutMs?: number): Promise<RunOutcome> {
+    const off = toolsOff ? this.offLaunch : null;
     const parser = this.profile.createParser();
-    const out: RunOutcome = Object.assign(parser.out, { exitCode: null, timedOut: false, webDenied: [], searches: 0 });
+    const template = off ? off.argsTemplate : this.template;
+    const launchedModel = template.some((a) => a.includes('{model}')) ? this.modelFor(tier) : null;
+    const out: RunOutcome = Object.assign(parser.out, { exitCode: null, timedOut: false, denyProblem: null, webDenied: [], searches: 0, launchedModel });
     const watcher = this.watcherFor(out);
     const onLine = (line: string): void => {
       parser.onLine(line);
@@ -550,7 +672,6 @@ export class CliAdapter implements ModelAdapter {
         this.log('warn', `web watcher: an event could not be read: ${e instanceof Error ? e.message : String(e)}`);
       }
     };
-    const template = this.template;
     const promptInArgs = template.some((a) => a.includes('{prompt}'));
     const systemInArgs = template.some((a) => a.includes('{system}'));
     const text = { prompt: systemInArgs ? prompt : `${system}\n\n${prompt}`, system };
@@ -559,6 +680,9 @@ export class CliAdapter implements ModelAdapter {
       const filled = this.fill(a, tier, maxOut, text);
       return (a === '{prompt}' || a === '{system}') && filled.startsWith('-') ? ` ${filled}` : filled;
     });
+    // A tools-off call has its own deny configuration; it is checked before
+    // and after the call. No other call has one to check.
+    if (off) out.denyProblem = this.toolsOffProblem(args);
     return new Promise((resolve) => {
       let buf = '';
       let stderr = '';
@@ -572,6 +696,8 @@ export class CliAdapter implements ModelAdapter {
         parser.finish();
         watcher?.finish();
         if (!out.errorHint && stderr) out.errorHint = stderr.split('\n')[0].slice(0, 300);
+        // A tool that ran during this call could have changed the config.
+        if (off && !out.denyProblem) out.denyProblem = this.toolsOffProblem(args);
         resolve(out);
       };
       if (args.some((a) => Buffer.byteLength(a, 'utf8') > MAX_ARG_BYTES)) {
@@ -593,8 +719,8 @@ export class CliAdapter implements ModelAdapter {
       let child: ChildProcess & { stdin: NonNullable<ChildProcess['stdin']>; stdout: NonNullable<ChildProcess['stdout']>; stderr: NonNullable<ChildProcess['stderr']> };
       try {
         child = spawn(this.target.file, argv, {
-          cwd: this.cwd,
-          env: this.env(tier, maxOut),
+          cwd: off ? this.agentDir : this.cwd,
+          env: this.env(tier, maxOut, off),
           stdio: ['pipe', 'pipe', 'pipe'],
           shell: false,
           windowsHide: true,
@@ -610,7 +736,7 @@ export class CliAdapter implements ModelAdapter {
       timer = setTimeout(() => {
         out.timedOut = true;
         child.kill('SIGKILL');
-      }, this.cfg.timeoutMs ?? 180_000);
+      }, callTimeoutMs(this.cfg.timeoutMs ?? 180_000, { timeoutMs }));
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => {
         buf += chunk;
@@ -764,7 +890,12 @@ export class CliAdapter implements ModelAdapter {
   }
 
   private async callWithTools(prompt: string, opts: CallOpts): Promise<CallResult> {
-    const r = await this.run(prompt, opts.system, opts.tier, opts.maxOutputTokens);
+    return this.toolsCallResult(await this.run(prompt, opts.system, opts.tier, opts.maxOutputTokens, false, opts.timeoutMs), prompt, opts);
+  }
+
+  // The checks every call of a tools-enabled agent passes, tools-off calls
+  // included: MCP servers and the web policy stay fail-closed.
+  private toolsCallResult(r: RunOutcome, prompt: string, opts: CallOpts): CallResult {
     if (r.initSeen && (r.mcpServers ?? []).length > 0) throw new AdapterError('violation', 'the CLI declared MCP servers the wrapper did not configure', null, r.usage);
     const webProblem = this.webViolation(r);
     if (webProblem) throw new AdapterError('violation', webProblem, null, r.usage);
@@ -780,16 +911,59 @@ export class CliAdapter implements ModelAdapter {
       if (this.profile.limitPattern.test(hint)) throw new AdapterError('vendor_limit', `CLI reported a vendor limit: ${hint}`, null, r.usage);
       throw new AdapterError('failure', `CLI call failed (exit ${r.exitCode}): ${hint}`, null, r.usage);
     }
-    if (r.toolEvents.length === 0) return { text: r.text, usage: r.usage };
+    if (r.toolEvents.length === 0) return { text: r.text, usage: r.usage, ...modelOf(r) };
     const names = [...new Set(r.toolEvents.map((e) => e.name))].slice(0, 20);
     const detail = `tools: ${r.toolEvents.length} tool event(s) in this call (${eventCounts(r)}): ${names.join(',')}`;
     this.log('warn', detail); // monitoring: survives quiet
-    return { text: r.text, usage: r.usage, detail };
+    return { text: r.text, usage: r.usage, ...modelOf(r), detail };
+  }
+
+  // One call of a tools-enabled agent with its tools off,
+  // in the profile's tools-off form. Whether that held is read from the call's
+  // own events and reported with the result, never assumed. A tool that ran
+  // anyway is logged, not fatal: this agent may use tools; the form only keeps
+  // a retry to its decision. MCP servers and the web policy are enforced as on
+  // every tools-on call.
+  private async callToolsOff(prompt: string, opts: CallOpts): Promise<CallResult> {
+    if (!this.offLaunch) {
+      const r = await this.callWithTools(prompt, opts);
+      return { ...r, toolsOff: { how: 'unavailable', held: false, detail: 'no tools-off form (adapter.argsTemplate replaces the launch arguments)' } };
+    }
+    const r = await this.run(prompt, opts.system, opts.tier, opts.maxOutputTokens, true, opts.timeoutMs);
+    const result = this.toolsCallResult(r, prompt, opts);
+    const off = this.toolsOffOutcome(r, this.offLaunch);
+    if (!off.held) this.log('warn', `tools off for this call did not hold (${this.profile.id}): ${off.detail}`); // monitoring: survives quiet
+    return { ...result, toolsOff: off };
+  }
+
+  private toolsOffOutcome(r: RunOutcome, off: ToolsOffMode): ToolsOffResult {
+    const problems: string[] = [];
+    const label = (e: ToolEvent): string => (e.target ? `${e.name}@${e.target}` : e.name);
+    const list = (es: ToolEvent[]): string => [...new Set(es.map(label))].slice(0, 10).join(',');
+    if (r.denyProblem) problems.push(`its configuration was not in place: ${r.denyProblem}`);
+    const mode = this.profile.expectedPermissionMode;
+    if (off.how === 'denied' && mode !== undefined && r.initSeen && r.permissionMode !== mode) problems.push(`the CLI ran in permission mode ${r.permissionMode ?? '(none)'}, not ${mode}`);
+    if (off.how === 'removed') {
+      const declared = r.initSeen ? (r.declaredTools ?? []).length + (r.mcpServers ?? []).length : 0;
+      if (declared > 0) problems.push(`the CLI declared ${declared} tool(s) or MCP server(s)`);
+      if (r.toolEvents.length > 0) problems.push(`${r.toolEvents.length} tool event(s): ${list(r.toolEvents)}`);
+    } else {
+      const ran = r.toolEvents.filter((e) => (e.status === 'executed' && !this.isOrchestration(e) && !this.isDiscovery(e)) || (e.status === 'unknown' && !this.isToleratedUnknown(e)));
+      if (ran.length > 0) problems.push(`${ran.length} tool step(s) ran or ended unclear despite the deny rules: ${list(ran)}`);
+    }
+    if (problems.length > 0) return { how: off.how, held: false, detail: problems.join('; ') };
+    const notes: string[] = [];
+    const blocked = r.toolEvents.filter((e) => e.status === 'blocked');
+    if (blocked.length > 0) notes.push(`the CLI refused ${blocked.length} tool attempt(s): ${list(blocked)}`);
+    const tolerated = r.toolEvents.filter((e) => e.status !== 'blocked');
+    if (tolerated.length > 0) notes.push(`${tolerated.length} orchestration or discovery step(s) inside the agent's own directories: ${list(tolerated)}`);
+    return { how: off.how, held: true, detail: notes.length > 0 ? notes.join('; ') : 'no tool event' };
   }
 
   async call(prompt: string, opts: CallOpts): Promise<CallResult> {
+    if (this.toolsEnabled && opts.toolsOff === true) return this.callToolsOff(prompt, opts);
     if (this.toolsEnabled) return this.callWithTools(prompt, opts);
-    const r = await this.run(prompt, opts.system, opts.tier, opts.maxOutputTokens);
+    const r = await this.run(prompt, opts.system, opts.tier, opts.maxOutputTokens, false, opts.timeoutMs);
     const executed = countStatus(r.toolEvents, 'executed');
     const effect = this.effectExecuted(r);
     const unknown = this.unknownCount(r);
@@ -817,9 +991,9 @@ export class CliAdapter implements ModelAdapter {
       if (disc > 0) detail += `${detail ? '; ' : ''}${disc} read-only discovery call(s) executed inside the agent's own directories${this.discoveryNote(r)}`;
       if (udisc > 0) detail += `${detail ? '; ' : ''}${udisc} discovery call(s) left unfinished inside the agent's own directories${this.unknownDiscoveryNote(r)}`;
       this.log('warn', detail);
-      return { text: r.text, usage: r.usage, blockedAttempts: blocked, detail };
+      return { text: r.text, usage: r.usage, ...modelOf(r), blockedAttempts: blocked, detail };
     }
-    return { text: r.text, usage: r.usage };
+    return { text: r.text, usage: r.usage, ...modelOf(r) };
   }
 
   private literalChecks(r1: RunOutcome, r2: RunOutcome, r3: RunOutcome, exists: boolean): ProbeCheck[] {

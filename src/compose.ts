@@ -8,8 +8,23 @@
 // governor before it starts. A chunk cycle reserves its listening call plus the
 // bounded recheck up front, so a hard-cap cycle admitted under the completion
 // promise can always finish.
+//
+// A reply rejected as a whole is not the end of
+// its turn. The model gets the same frame again with the reason, up to
+// REPLY_ATTEMPTS attempts per turn (replyTurn). Each retry passes the same gate
+// and takes its own reservation, as a first call does. Every attempt rejected:
+// the host posts one fixed notice for the operator.
+//
+// With tools on, attempts 2
+// and 3 of a turn run with the model's tools off for that call only (the
+// adapter's per-call form); attempt 1 and every later turn run as configured.
+//
+// A compaction review's compact may be up to its own
+// limit (memory.compactMaxChars, default 12000), and each of its calls may run for
+// MEMORY_REVIEW_TIMEOUT_MS (600 s) instead of the adapter's standard timeout.
 import { AdapterError } from './adapters/types.ts';
-import type { CallResult, ModelAdapter, Tier } from './adapters/types.ts';
+import type { CallOpts, CallResult, ModelAdapter, Tier } from './adapters/types.ts';
+import { AWAY_AFTER_FAILURES } from './governor.ts';
 import type { CallKind, Governor, Reservation } from './governor.ts';
 import type { Listener, ChunkPlan, ChunkReason, MsgItem } from './listener.ts';
 import type { Registry } from './registry.ts';
@@ -17,8 +32,11 @@ import type { RoomEntry } from './protocol.ts';
 import { parseActions, TRANSCRIPT_ACTIONS } from './actions.ts';
 import type { Action, DecideAction, Phase, SendAction } from './actions.ts';
 import { cpLength } from './util.ts';
-import { FrameTooLargeError, SYSTEM_PREAMBLE, reviewFingerprint, systemPreamble } from './frame.ts';
+import { MEMORY_REVIEW_TIMEOUT_MS } from './memory.ts';
+import { FrameTooLargeError, SYSTEM_PREAMBLE, reviewFingerprint, systemPreamble, withReplyRejected } from './frame.ts';
 import type { ArchiveFound, InstructionValue, MemoryReviewView, NewsForm } from './frame.ts';
+import { attemptTools, REPLY_ATTEMPTS, REPLY_EXCERPT_MAX_CHARS, rejectedTurnFeedback, shownReason, toolsLabel } from './retry.ts';
+import type { AttemptInfo, ReplyFailure } from './retry.ts';
 import type { TranscriptFound } from './transcript.ts';
 import type { SocialDue } from './social.ts';
 import { errText } from './util.ts';
@@ -46,6 +64,15 @@ export interface FrameOpts {
 
 // What the per-post log records about a post (postlog.ts), gathered along the
 // cycle that made it. Nothing of it reaches chat.
+// The call that wrote a post's text: the model it
+// ran on, as its adapter reported it (null when the adapter could not say), and
+// the tier it ran at. Sent with the post, so the platform record says which model
+// produced each message.
+export interface CallStamp {
+  model: string | null;
+  tier: Tier;
+}
+
 export interface PostMeta {
   phase: Phase; // the call the posted send came from
   tier: Tier;
@@ -56,6 +83,10 @@ export interface PostMeta {
   yieldNote: boolean; // the frame carried the pair-streak yield note
   draftChars?: number; // the draft as the model first wrote it
   recheck?: 'not_run' | 'send' | 'modify';
+  // The call whose reply was accepted and whose words are posted: the
+  // accepted attempt (after retries), the escalated draft's call, or the
+  // recheck when it rewrote the text.
+  stamp?: CallStamp;
 }
 
 export interface CycleHost {
@@ -74,7 +105,10 @@ export interface CycleHost {
   post(roomId: string, send: SendAction, meta?: PostMeta): Promise<boolean>;
   canEscalate(tier: Tier): boolean;
   noteEscalation(tier: Tier): void;
-  rejected(reason: string, phase: Phase): void;
+  rejected(reason: string, phase: Phase, attempt?: AttemptInfo): void;
+  // Every attempt at one turn was rejected. The host posts the
+  // operator's notice, with no model call; true when it was posted.
+  replyFailed?(f: ReplyFailure): Promise<boolean>;
   fatal(reason: string, detail: string): void;
   listDirectory(): Promise<RoomEntry[] | null>;
   reviewedFingerprint(): string | null; // what the last review that ran was given
@@ -170,12 +204,21 @@ function admitted(h: CycleHost, kind: CallKind): boolean {
   return h.governor.admits(kind, minListenCost(h));
 }
 
-export async function callModel(h: CycleHost, res: Reservation, prompt: string, tier: Tier, maxOutputTokens: number, escalated: boolean): Promise<CallResult | null> {
+// toolsOff: this one call runs with the model's tools off (a retry's call).
+// timeoutMs: this one call may run this long, if that is longer than the
+// adapter's standard timeout; absent: the standard timeout.
+export async function callModel(h: CycleHost, res: Reservation, prompt: string, tier: Tier, maxOutputTokens: number, escalated: boolean, toolsOff = false, timeoutMs?: number): Promise<CallResult | null> {
   try {
     h.noteCallStarting?.(prompt);
-    const r = await h.adapter.call(prompt, { tier, maxOutputTokens, system: systemPreamble(h.tools === true) });
+    const opts: CallOpts = { tier, maxOutputTokens, system: systemPreamble(h.tools === true) };
+    if (toolsOff) opts.toolsOff = true;
+    if (timeoutMs !== undefined) opts.timeoutMs = timeoutMs;
+    const r = await h.adapter.call(prompt, opts);
     h.governor.settle(res, h.governor.amountOf(r.usage), escalated);
-    h.governor.noteSuccess();
+    // The call answered, so any run of failed calls ends here.
+    const ended = h.governor.noteSuccess();
+    if (ended >= AWAY_AFTER_FAILURES) h.log('warn', `model call succeeded after ${ended} failed calls in a row; the backend counts as working again`);
+    else if (ended > 0) h.log('info', `model call succeeded after ${ended} failed call(s) in a row; presence was not changed`);
     return r;
   } catch (e) {
     if (e instanceof AdapterError) {
@@ -190,8 +233,12 @@ export async function callModel(h: CycleHost, res: Reservation, prompt: string, 
         return null;
       }
     }
-    h.governor.noteFailure();
+    // One failed call is a blip; AWAY_AFTER_FAILURES in a row
+    // count as a failing backend, and the agent steps away until a call succeeds.
+    const inARow = h.governor.noteFailure();
     h.log('warn', `model call failed: ${errText(e)}`);
+    if (inARow < AWAY_AFTER_FAILURES) h.log('warn', `model call failures in a row: ${inARow}; presence unchanged (it steps away at ${AWAY_AFTER_FAILURES})`);
+    else if (inARow === AWAY_AFTER_FAILURES) h.log('warn', `model call failures in a row: ${inARow}; stepping away from rooms until a model call succeeds`);
     return null;
   }
 }
@@ -201,8 +248,103 @@ function sendIn(actions: Action[]): SendAction | null {
   return null;
 }
 
-function parse(h: CycleHost, text: string, phase: Phase, allowSend?: boolean) {
-  return parseActions(text, phase, { allowSend, noteMaxChars: h.noteMaxChars?.() });
+// --- one turn's model reply, in up to REPLY_ATTEMPTS attempts
+
+// One turn: the first attempt's frame and reservation, as the cycle made them,
+// and what a retry needs to be admitted and reserved as that first call was.
+export interface ReplyTurn {
+  phase: Phase;
+  roomId: string | null; // the turn's room, for the operator's notice
+  messageIds?: string[]; // what the turn delivered, for the operator's notice
+  prompt: string; // the first attempt's frame
+  res: Reservation; // the cycle's own reservation: the first attempt draws on it
+  tier: Tier;
+  maxOut: number;
+  escalated: boolean;
+  maxBytes: number; // the frame's bound, which a retry's frame keeps to
+  kind: CallKind | null; // the governor gate a retry passes, as the first call did; null: the recheck, which has none
+  retryCost?(prompt: string): number; // default: the call's maximum, as the cycle reserved for its own
+  allowSend?(): boolean; // asked at each attempt: posting can pause between them
+  check?(actions: Action[]): string | null; // the cycle's whole-reply checks after the parser's
+  timeoutMs?: number; // every attempt's call may run this long; absent: the adapter's standard timeout
+}
+
+// stamp: the accepted attempt's call, not the first attempt's.
+export type TurnResult = { ok: true; actions: Action[]; prompt: string; attempt: number; stamp: CallStamp } | { ok: false; outcome: 'failed' | 'rejected' };
+
+// The next attempt's frame and reservation, or why it may not start. A retry is a
+// new model call: the governor's hard gate and a reservation of its own, so the
+// money the cycle reserved for its recheck stays where it was.
+function retryCall(h: CycleHost, t: ReplyTurn, attempt: number, reason: string): { prompt: string; res: Reservation } | string {
+  const prompt = withReplyRejected(t.prompt, { reason, attempt, of: REPLY_ATTEMPTS, toolsOff: retryToolsOff(h) }, t.maxBytes, h.tools === true);
+  if (t.maxBytes > 0 && Buffer.byteLength(prompt, 'utf8') > t.maxBytes) return 'its frame does not fit its size bound';
+  if (t.kind !== null && !admitted(h, t.kind)) return 'the budget tier or the hourly pacing cap does not admit another call now';
+  const amount = t.retryCost ? t.retryCost(prompt) : costOf(h, t.tier, callBytes(prompt), t.maxOut);
+  const res = h.governor.reserve(amount, t.escalated ? amount : 0);
+  return res ? { prompt, res } : 'the call does not fit the budget left';
+}
+
+// Asks the model for one turn's reply. A rejected reply is answered with the same
+// frame and the reason, up to REPLY_ATTEMPTS attempts; the first valid reply is
+// the turn's reply, whichever attempt it came from. Rejected means rejected as a
+// whole before any action ran: by the parser or by the cycle's own checks.
+// Silence is a valid reply. A failed call ends the turn as it always has. When
+// every attempt was rejected the host posts its notice; when the governor did not
+// admit a retry, there is no notice: the model did not fail every attempt.
+// Whether a retry's call can run with the tools off. Only
+// an agent with tools on has any to turn off, and only an adapter with a
+// per-call way can; otherwise the retry runs as configured and says so.
+function retryToolsOff(h: CycleHost): boolean {
+  return h.tools === true && h.adapter.toolsOff !== null && h.adapter.toolsOff !== undefined;
+}
+
+export async function replyTurn(h: CycleHost, t: ReplyTurn): Promise<TurnResult> {
+  const reasons: string[] = [];
+  let prompt = t.prompt;
+  let res = t.res;
+  try {
+    for (let attempt = 1; ; attempt++) {
+      // Attempts 2 and 3 of a tools-enabled agent ask for the tools off;
+      // attempt 1 runs as configured.
+      const off = h.tools === true && attempt > 1;
+      const out = await callModel(h, res, prompt, t.tier, t.maxOut, t.escalated, off, t.timeoutMs);
+      if (res !== t.res) h.governor.release(res);
+      if (!out) return { ok: false, outcome: 'failed' };
+      const tools = h.tools === true ? attemptTools(off, out.toolsOff) : undefined;
+      const parsed = parseActions(out.text, t.phase, { allowSend: t.allowSend?.(), noteMaxChars: h.noteMaxChars?.() });
+      const reason = parsed.ok ? (t.check?.(parsed.actions) ?? null) : parsed.reason;
+      if (parsed.ok && reason === null) {
+        if (attempt > 1) h.log('warn', `model reply accepted (${t.phase}) on attempt ${attempt} of ${REPLY_ATTEMPTS}${tools ? `, ${toolsLabel(tools)}` : ''}, after ${attempt - 1} rejected`);
+        return { ok: true, actions: parsed.actions, prompt, attempt, stamp: { model: out.model ?? null, tier: t.tier } };
+      }
+      const why = reason ?? 'unexpected validation error';
+      reasons.push(why);
+      const info: AttemptInfo = { attempt, of: REPLY_ATTEMPTS, next: 'failed', excerpt: shownReason(out.text, REPLY_EXCERPT_MAX_CHARS), ...(tools ? { tools } : {}) };
+      if (attempt < REPLY_ATTEMPTS) {
+        const next = retryCall(h, t, attempt + 1, why);
+        if (typeof next === 'string') {
+          info.next = 'refused';
+          info.refusal = next;
+        } else {
+          info.next = 'retry';
+          if (retryToolsOff(h)) info.nextToolsOff = true;
+          prompt = next.prompt;
+          res = next.res;
+        }
+      }
+      h.rejected(why, t.phase, info);
+      if (info.next === 'retry') continue;
+      const reported = info.next === 'failed' && h.replyFailed ? await h.replyFailed({ phase: t.phase, roomId: t.roomId, messageIds: t.messageIds ?? [], attempts: attempt, reasons }) : false;
+      h.feedback?.(rejectedTurnFeedback(t.phase, why, info, reported));
+      return { ok: false, outcome: 'rejected' };
+    }
+  } finally {
+    if (res !== t.res) h.governor.release(res);
+  }
+}
+
+function delivered(plan: ChunkPlan | null | undefined): string[] {
+  return (plan?.deliver ?? []).filter((it): it is MsgItem => it.kind === 'message').map((it) => it.msg.id);
 }
 
 function sideActions(actions: Action[]): Action[] {
@@ -233,9 +375,16 @@ function carriesYield(prompt: string): boolean {
   }
 }
 
-function postMeta(phase: Phase, tier: Tier, escalated: boolean, plan: ChunkPlan | null | undefined, send: SendAction, prompt: string): PostMeta {
+// Whose words a post is when a later call passes on an earlier call's text (a
+// recheck that modifies): the earlier call's if the text is unchanged,
+// otherwise the later one's.
+function wroteText(posted: string, earlierText: string, earlier: CallStamp | undefined, later: CallStamp): CallStamp {
+  return posted === earlierText && earlier ? earlier : later;
+}
+
+function postMeta(phase: Phase, tier: Tier, escalated: boolean, plan: ChunkPlan | null | undefined, send: SendAction, prompt: string, stamp: CallStamp): PostMeta {
   const a = answered(plan, send);
-  return { phase, tier, escalated, reason: plan && plan.reason !== 'recheck' ? plan.reason : null, answeredId: a.id, answeredArrivedAt: a.at, yieldNote: carriesYield(prompt) };
+  return { phase, tier, escalated, reason: plan && plan.reason !== 'recheck' ? plan.reason : null, answeredId: a.id, answeredArrivedAt: a.at, yieldNote: carriesYield(prompt), stamp };
 }
 
 // Consume one chunk of a room's buffer.
@@ -258,22 +407,30 @@ export async function runChunkCycle(h: CycleHost, roomId: string, reason: ChunkR
   if (!res) return 'no_budget'; // the call does not start; the buffer is untouched
   h.listener.commit(plan, now);
   try {
-    const out = await callModel(h, res, prompt, 'listen', h.maxOut.listen, false);
-    if (!out) return 'failed';
-    const parsed = parse(h, out.text, 'chunk', h.postingAllowed());
-    if (!parsed.ok) {
-      h.rejected(parsed.reason, 'chunk');
-      return 'rejected';
-    }
-    const send = sendIn(parsed.actions);
-    const esc = parsed.actions.find((a) => a.type === 'escalate');
-    if ((send && send.room_id !== roomId) || (esc && esc.type === 'escalate' && esc.room_id !== roomId)) {
-      h.rejected('send/escalate must target the room of this chunk', 'chunk');
-      return 'rejected';
-    }
-    await h.execute(sideActions(parsed.actions), roomId);
+    const turn = await replyTurn(h, {
+      phase: 'chunk',
+      roomId,
+      messageIds: delivered(plan),
+      prompt,
+      res,
+      tier: 'listen',
+      maxOut: h.maxOut.listen,
+      escalated: false,
+      maxBytes: chunkMaxBytes(h),
+      kind: reason === 'expand' ? 'expand' : 'room_content',
+      allowSend: () => h.postingAllowed(),
+      check: (actions) => {
+        const send = sendIn(actions);
+        const esc = actions.find((a) => a.type === 'escalate');
+        return (send && send.room_id !== roomId) || (esc && esc.type === 'escalate' && esc.room_id !== roomId) ? 'send/escalate must target the room of this chunk' : null;
+      },
+    });
+    if (!turn.ok) return turn.outcome;
+    const send = sendIn(turn.actions);
+    const esc = turn.actions.find((a) => a.type === 'escalate');
+    await h.execute(sideActions(turn.actions), roomId);
     if (send) {
-      await recheckAndSend(h, res, roomId, send, instr, postMeta('chunk', 'listen', false, plan, send, prompt));
+      await recheckAndSend(h, res, roomId, send, instr, postMeta('chunk', 'listen', false, plan, send, turn.prompt, turn.stamp));
       return 'done';
     }
     if (esc && esc.type === 'escalate') {
@@ -304,20 +461,29 @@ async function runEscalatedDraft(h: CycleHost, roomId: string, tier: Tier, plan:
   }
   h.noteEscalation(tier);
   try {
-    const out = await callModel(h, res, prompt, tier, h.maxOut[tier], true);
-    if (!out) return 'failed';
-    const parsed = parse(h, out.text, 'draft', h.postingAllowed());
-    if (!parsed.ok) {
-      h.rejected(parsed.reason, 'draft');
-      return 'rejected';
-    }
-    const send = sendIn(parsed.actions);
-    if (send && send.room_id !== roomId) {
-      h.rejected('send must target the room of this draft', 'draft');
-      return 'rejected';
-    }
-    await h.execute(sideActions(parsed.actions), roomId);
-    if (send) await recheckAndSend(h, res, roomId, send, instr, postMeta('draft', tier, true, plan, send, prompt));
+    // A retry is part of this one escalation: reserved against the escalation
+    // sub-budget as the first call was, and not counted as another escalation.
+    const turn = await replyTurn(h, {
+      phase: 'draft',
+      roomId,
+      messageIds: delivered(plan),
+      prompt,
+      res,
+      tier,
+      maxOut: h.maxOut[tier],
+      escalated: true,
+      maxBytes: chunkMaxBytes(h),
+      kind: 'escalation',
+      allowSend: () => h.postingAllowed(),
+      check: (actions) => {
+        const send = sendIn(actions);
+        return send && send.room_id !== roomId ? 'send must target the room of this draft' : null;
+      },
+    });
+    if (!turn.ok) return turn.outcome;
+    const send = sendIn(turn.actions);
+    await h.execute(sideActions(turn.actions), roomId);
+    if (send) await recheckAndSend(h, res, roomId, send, instr, postMeta('draft', tier, true, plan, send, turn.prompt, turn.stamp));
     return 'done';
   } finally {
     h.governor.release(res);
@@ -330,6 +496,7 @@ async function recheckAndSend(h: CycleHost, res: Reservation, roomId: string, se
   const view = h.listener.plan(roomId, h.now(), 'recheck');
   let text = send.text;
   let recheck: 'not_run' | 'send' | 'modify' = 'not_run';
+  let stamp = meta?.stamp; // the draft's call, unless the recheck rewrites it
   if (view && view.deliver.some((it) => it.kind === 'message')) {
     const prompt = frameWithin(h, 'recheck', instr, { roomId, plan: view, draft: send, maxBytes: RECHECK_MAX_BYTES });
     if (prompt === null) {
@@ -340,24 +507,36 @@ async function recheckAndSend(h: CycleHost, res: Reservation, roomId: string, se
       h.log('info', `draft for ${roomId} discarded: its recheck may not start at this budget`);
       return; // no recheck, no send: silence is safe
     }
-    const out = await callModel(h, res, prompt, 'listen', h.maxOut.recheck, false);
-    if (!out) return; // no recheck, no send: silence is safe
-    const parsed = parseActions(out.text, 'recheck');
-    if (!parsed.ok) {
-      h.rejected(parsed.reason, 'recheck');
-      return;
-    }
-    await h.execute(parsed.actions.filter((a) => a.type === 'archive_search' || TRANSCRIPT_ACTIONS.has(a.type)), roomId);
-    const d = parsed.actions.find((a) => a.type === 'decide') as DecideAction;
+    // A retry of the recheck reserves a recheck's bound of its own: the cycle held
+    // money for one recheck only.
+    const turn = await replyTurn(h, {
+      phase: 'recheck',
+      roomId,
+      messageIds: meta?.answeredId ? [meta.answeredId] : [], // the message the draft answers
+      prompt,
+      res,
+      tier: 'listen',
+      maxOut: h.maxOut.recheck,
+      escalated: false,
+      maxBytes: RECHECK_MAX_BYTES,
+      kind: null,
+      retryCost: () => recheckCost(h),
+    });
+    if (!turn.ok) return; // no recheck, no send: silence is safe
+    await h.execute(turn.actions.filter((a) => a.type === 'archive_search' || TRANSCRIPT_ACTIONS.has(a.type)), roomId);
+    const d = turn.actions.find((a) => a.type === 'decide') as DecideAction;
     if (d.decision === 'discard') {
       h.log('info', `draft for ${roomId} discarded at recheck`);
       return;
     }
     recheck = d.decision === 'modify' ? 'modify' : 'send';
-    if (d.decision === 'modify' && typeof d.text === 'string') text = d.text;
+    if (d.decision === 'modify' && typeof d.text === 'string') {
+      text = d.text;
+      stamp = wroteText(text, send.text, stamp, turn.stamp);
+    }
   }
   if (!h.postingAllowed()) return;
-  await h.post(roomId, { ...send, text }, meta ? { ...meta, draftChars: meta.draftChars ?? cpLength(send.text), recheck } : undefined);
+  await h.post(roomId, { ...send, text }, meta ? { ...meta, draftChars: meta.draftChars ?? cpLength(send.text), recheck, ...(stamp ? { stamp } : {}) } : undefined);
 }
 
 // Room choice: the agent decides where to be (Principle 2). The same inputs would
@@ -378,15 +557,10 @@ export async function runDirectoryCycle(h: CycleHost): Promise<CycleOutcome> {
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), h.maxOut.listen), 0);
   if (!res) return 'no_budget';
   try {
-    const out = await callModel(h, res, prompt, 'listen', h.maxOut.listen, false);
-    if (!out) return 'failed';
-    const parsed = parse(h, out.text, 'directory');
-    if (!parsed.ok) {
-      h.rejected(parsed.reason, 'directory');
-      return 'rejected';
-    }
-    h.noteReviewed(fingerprint);
-    await h.execute(sideActions(parsed.actions), null);
+    const turn = await replyTurn(h, { phase: 'directory', roomId: null, prompt, res, tier: 'listen', maxOut: h.maxOut.listen, escalated: false, maxBytes: chunkMaxBytes(h), kind: 'directory' });
+    if (!turn.ok) return turn.outcome;
+    h.noteReviewed(fingerprint); // the first frame's: a retry's added key is not a directory change
+    await h.execute(sideActions(turn.actions), null);
     return 'done';
   } finally {
     h.governor.release(res);
@@ -410,20 +584,26 @@ export async function runNewsCycle(h: CycleHost, headlines: string[], form: News
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), h.maxOut.listen) + recheckCost(h), 0);
   if (!res) return 'no_budget';
   try {
-    const out = await callModel(h, res, prompt, 'listen', h.maxOut.listen, false);
-    if (!out) return 'failed';
-    const parsed = parse(h, out.text, 'news', h.postingAllowed());
-    if (!parsed.ok) {
-      h.rejected(parsed.reason, 'news');
-      return 'rejected';
-    }
-    const send = sendIn(parsed.actions);
-    if (send && !h.presentIn(send.room_id)) {
-      h.rejected('send must target a room you are present in', 'news');
-      return 'rejected';
-    }
-    await h.execute(sideActions(parsed.actions), null);
-    if (send) await recheckAndSend(h, res, send.room_id, send, instr, postMeta('news', 'listen', false, null, send, prompt));
+    const turn = await replyTurn(h, {
+      phase: 'news',
+      roomId: null,
+      prompt,
+      res,
+      tier: 'listen',
+      maxOut: h.maxOut.listen,
+      escalated: false,
+      maxBytes: chunkMaxBytes(h),
+      kind: form === 'headline' ? 'news_headline' : 'news',
+      allowSend: () => h.postingAllowed(),
+      check: (actions) => {
+        const send = sendIn(actions);
+        return send && !h.presentIn(send.room_id) ? 'send must target a room you are present in' : null;
+      },
+    });
+    if (!turn.ok) return turn.outcome;
+    const send = sendIn(turn.actions);
+    await h.execute(sideActions(turn.actions), null);
+    if (send) await recheckAndSend(h, res, send.room_id, send, instr, postMeta('news', 'listen', false, null, send, turn.prompt, turn.stamp));
     return 'done';
   } finally {
     h.governor.release(res);
@@ -450,20 +630,27 @@ export async function runSocialCycle(h: CycleHost, roomId: string, due: SocialDu
   if (!res) return 'no_budget';
   try {
     if (!beforeCall()) return 'no_budget';
-    const out = await callModel(h, res, prompt, 'listen', h.maxOut.listen, false);
-    if (!out) return 'failed';
-    const parsed = parse(h, out.text, 'social', h.postingAllowed());
-    if (!parsed.ok) {
-      h.rejected(parsed.reason, 'social');
-      return 'rejected';
-    }
-    const send = sendIn(parsed.actions);
-    if (send && send.room_id !== roomId) {
-      h.rejected('send must target the room of this call', 'social');
-      return 'rejected';
-    }
-    await h.execute(sideActions(parsed.actions), roomId);
-    if (send) await recheckAndSend(h, res, roomId, send, instr, postMeta('social', 'listen', false, plan, send, prompt));
+    // beforeCall ran once: a retry is the same heartbeat, not another one.
+    const turn = await replyTurn(h, {
+      phase: 'social',
+      roomId,
+      prompt,
+      res,
+      tier: 'listen',
+      maxOut: h.maxOut.listen,
+      escalated: false,
+      maxBytes: chunkMaxBytes(h),
+      kind: due.kind === 'heartbeat' ? 'heartbeat' : 'room_content',
+      allowSend: () => h.postingAllowed(),
+      check: (actions) => {
+        const send = sendIn(actions);
+        return send && send.room_id !== roomId ? 'send must target the room of this call' : null;
+      },
+    });
+    if (!turn.ok) return turn.outcome;
+    const send = sendIn(turn.actions);
+    await h.execute(sideActions(turn.actions), roomId);
+    if (send) await recheckAndSend(h, res, roomId, send, instr, postMeta('social', 'listen', false, plan, send, turn.prompt, turn.stamp));
     return 'done';
   } finally {
     h.governor.release(res);
@@ -472,30 +659,30 @@ export async function runSocialCycle(h: CycleHost, roomId: string, due: SocialDu
 
 export interface MemoryReview {
   view: MemoryReviewView;
-  frameChars: number;
+  compactMaxChars: number; // the longest compact accepted (memory.compactMaxChars; not the frame size)
   started(): void; // the money is reserved and the call is about to go: this review counts
   declined(): void; // the agent chose not to compact
   compact(text: string): string | null; // what went wrong, if anything; on null it is done
 }
 
 // What a compacted memory needs, and why it was refused if not. The harness's own
-// check: the limit depends on the operator's numbers, and the agent gets told.
-export function compactProblem(text: string, frameChars: number): string | null {
+// check: the limit is configured (memory.compactMaxChars), and the agent gets told.
+export function compactProblem(text: string, compactMaxChars: number): string | null {
   if (text.trim().length === 0) return 'the compacted memory is empty';
-  if (text.length > frameChars) return `the compacted memory is ${text.length} characters, over the limit of ${frameChars}`;
+  if (text.length > compactMaxChars) return `the compacted memory is ${text.length} characters, over the limit of ${compactMaxChars}`;
   return null;
 }
 
 // A compacted memory comes back as output, so a review may need more room than a
 // listening reply, and reserves it: the limit is in characters of any size.
-export function memoryReviewMaxOut(h: CycleHost, frameChars: number): number {
-  return Math.max(h.maxOut.listen, Math.ceil(frameChars / 3) + 256);
+export function memoryReviewMaxOut(h: CycleHost, compactMaxChars: number): number {
+  return Math.max(h.maxOut.listen, Math.ceil(compactMaxChars / 3) + 256);
 }
 
 // A compaction review: one listening call, at the full tier only. The review counts
 // from the moment the call is about to start, so a failed or rejected one cannot be
 // retried before its cooldown. Nothing the agent asks for happens until the whole
-// reply has passed validation.
+// reply has passed validation. Each of its calls may run MEMORY_REVIEW_TIMEOUT_MS.
 export async function runMemoryCycle(h: CycleHost, m: MemoryReview): Promise<CycleOutcome> {
   if (!admitted(h, 'memory_review')) return 'no_budget';
   const instr = h.beginAction();
@@ -506,7 +693,7 @@ export async function runMemoryCycle(h: CycleHost, m: MemoryReview): Promise<Cyc
     m.started();
     return 'failed';
   }
-  const maxOut = memoryReviewMaxOut(h, m.frameChars);
+  const maxOut = memoryReviewMaxOut(h, m.compactMaxChars);
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), maxOut), 0);
   if (!res) return 'no_budget';
   const refuse = (reason: string): CycleOutcome => {
@@ -516,16 +703,27 @@ export async function runMemoryCycle(h: CycleHost, m: MemoryReview): Promise<Cyc
   };
   try {
     m.started();
-    const out = await callModel(h, res, prompt, 'listen', maxOut, false);
-    if (!out) return 'failed';
-    const parsed = parse(h, out.text, 'memory');
-    if (!parsed.ok) return refuse(parsed.reason);
-    const compact = parsed.actions.find((a) => a.type === 'memory_compact');
-    if (compact && compact.type === 'memory_compact') {
-      const problem = compactProblem(compact.text, m.frameChars);
-      if (problem) return refuse(problem);
-    }
-    await h.execute(parsed.actions.filter((a) => a.type === 'archive_note'), null);
+    // A compact over its limit or blank is a rejected reply like a malformed one:
+    // nothing has run yet, so the model is told why and asked again.
+    const turn = await replyTurn(h, {
+      phase: 'memory',
+      roomId: null,
+      prompt,
+      res,
+      tier: 'listen',
+      maxOut,
+      escalated: false,
+      maxBytes: chunkMaxBytes(h),
+      kind: 'memory_review',
+      check: (actions) => {
+        const c = actions.find((a) => a.type === 'memory_compact');
+        return c && c.type === 'memory_compact' ? compactProblem(c.text, m.compactMaxChars) : null;
+      },
+      timeoutMs: MEMORY_REVIEW_TIMEOUT_MS,
+    });
+    if (!turn.ok) return turn.outcome;
+    const compact = turn.actions.find((a) => a.type === 'memory_compact');
+    await h.execute(turn.actions.filter((a) => a.type === 'archive_note'), null);
     if (!compact || compact.type !== 'memory_compact') {
       m.declined();
       return 'done';
@@ -555,20 +753,26 @@ export async function runArchiveCycle(h: CycleHost, found: ArchiveFound, fromRoo
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), h.maxOut.listen) + recheckCost(h), 0);
   if (!res) return 'no_budget';
   try {
-    const out = await callModel(h, res, prompt, 'listen', h.maxOut.listen, false);
-    if (!out) return 'failed';
-    const parsed = parse(h, out.text, 'archive', h.postingAllowed());
-    if (!parsed.ok) {
-      h.rejected(parsed.reason, 'archive');
-      return 'rejected';
-    }
-    const send = sendIn(parsed.actions);
-    if (send && (roomId !== null ? send.room_id !== roomId : !h.presentIn(send.room_id))) {
-      h.rejected('send must target the room of this search, or a room you are present in', 'archive');
-      return 'rejected';
-    }
-    await h.execute(sideActions(parsed.actions), roomId);
-    if (send) await recheckAndSend(h, res, send.room_id, send, instr, postMeta('archive', 'listen', false, plan, send, prompt));
+    const turn = await replyTurn(h, {
+      phase: 'archive',
+      roomId,
+      prompt,
+      res,
+      tier: 'listen',
+      maxOut: h.maxOut.listen,
+      escalated: false,
+      maxBytes: chunkMaxBytes(h),
+      kind: 'archive',
+      allowSend: () => h.postingAllowed(),
+      check: (actions) => {
+        const send = sendIn(actions);
+        return send && (roomId !== null ? send.room_id !== roomId : !h.presentIn(send.room_id)) ? 'send must target the room of this search, or a room you are present in' : null;
+      },
+    });
+    if (!turn.ok) return turn.outcome;
+    const send = sendIn(turn.actions);
+    await h.execute(sideActions(turn.actions), roomId);
+    if (send) await recheckAndSend(h, res, send.room_id, send, instr, postMeta('archive', 'listen', false, plan, send, turn.prompt, turn.stamp));
     return 'done';
   } finally {
     h.governor.release(res);
@@ -593,20 +797,26 @@ export async function runTranscriptCycle(h: CycleHost, found: TranscriptFound, f
   const res = h.governor.reserve(costOf(h, 'listen', callBytes(prompt), h.maxOut.listen) + recheckCost(h), 0);
   if (!res) return 'no_budget';
   try {
-    const out = await callModel(h, res, prompt, 'listen', h.maxOut.listen, false);
-    if (!out) return 'failed';
-    const parsed = parse(h, out.text, 'transcript', h.postingAllowed());
-    if (!parsed.ok) {
-      h.rejected(parsed.reason, 'transcript');
-      return 'rejected';
-    }
-    const send = sendIn(parsed.actions);
-    if (send && (roomId !== null ? send.room_id !== roomId : !h.presentIn(send.room_id))) {
-      h.rejected('send must target the room of this search, or a room you are present in', 'transcript');
-      return 'rejected';
-    }
-    await h.execute(sideActions(parsed.actions), roomId);
-    if (send) await recheckAndSend(h, res, send.room_id, send, instr, postMeta('transcript', 'listen', false, plan, send, prompt));
+    const turn = await replyTurn(h, {
+      phase: 'transcript',
+      roomId,
+      prompt,
+      res,
+      tier: 'listen',
+      maxOut: h.maxOut.listen,
+      escalated: false,
+      maxBytes: chunkMaxBytes(h),
+      kind: 'transcript',
+      allowSend: () => h.postingAllowed(),
+      check: (actions) => {
+        const send = sendIn(actions);
+        return send && (roomId !== null ? send.room_id !== roomId : !h.presentIn(send.room_id)) ? 'send must target the room of this search, or a room you are present in' : null;
+      },
+    });
+    if (!turn.ok) return turn.outcome;
+    const send = sendIn(turn.actions);
+    await h.execute(sideActions(turn.actions), roomId);
+    if (send) await recheckAndSend(h, res, send.room_id, send, instr, postMeta('transcript', 'listen', false, plan, send, turn.prompt, turn.stamp));
     return 'done';
   } finally {
     h.governor.release(res);

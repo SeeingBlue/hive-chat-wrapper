@@ -3,6 +3,10 @@
 // everything else goes and is never pruned. An operator can adjust the five numbers
 // from the agent-operator page: the platform delivers them with the notices, and they
 // are validated again here, because the channel is not trusted.
+//
+// The longest compacted memory a review may write is
+// its own number, compactMaxChars (default 12000), no longer frameChars. It is local
+// config only (agent.json memory.compactMaxChars), not one of the operator's five.
 import { HOUR_MS } from './util.ts';
 
 export interface MemoryConfig {
@@ -13,7 +17,13 @@ export interface MemoryConfig {
   archiveReturnChars: number; // what one archive search can return in total
 }
 
+// The operator's five numbers, the ones the platform and the agent-operator page hold.
 export type MemoryKey = keyof MemoryConfig;
+
+// What the wrapper runs with: the five, and the local-only compaction limit.
+export interface LocalMemoryConfig extends MemoryConfig {
+  compactMaxChars: number; // the longest memory_compact text a review accepts
+}
 
 export const MEMORY_KEYS: MemoryKey[] = ['frameChars', 'fileCapChars', 'noteMaxChars', 'reviewThresholdChars', 'archiveReturnChars'];
 
@@ -34,7 +44,16 @@ export const MEMORY_BOUNDS: Record<MemoryKey, [number, number]> = {
   archiveReturnChars: [500, 6_000],
 };
 
+// The compaction limit, local config only (see above). At most
+// fileCapChars, or a compact could fill the file and refuse every later note.
+export const DEFAULT_COMPACT_MAX_CHARS = 12_000;
+export const COMPACT_MAX_BOUNDS: [number, number] = [2_000, 64_000];
+
 export const MEMORY_REVIEW_COOLDOWN_MS = 6 * HOUR_MS;
+// Every call of a compaction review (each of its attempts) may
+// run this long, where other calls keep the adapter's standard timeout (timeoutMs,
+// 180 s for the CLI adapter). A longer standard timeout is kept.
+export const MEMORY_REVIEW_TIMEOUT_MS = 600_000;
 export const MEMORY_REVIEW_SILENCE_DEFER_MS = HOUR_MS;
 export const ARCHIVE_QUERY_MAX_CHARS = 200;
 export const ARCHIVE_CALLS_PER_HOUR = 6;
@@ -56,11 +75,11 @@ export function boundsText(key: MemoryKey): string {
 }
 
 // Local config: anything wrong refuses to start.
-export function memoryOf(raw: unknown): MemoryConfig {
-  if (raw === undefined || raw === null) return { ...DEFAULT_MEMORY };
+export function memoryOf(raw: unknown): LocalMemoryConfig {
+  if (raw === undefined || raw === null) return { ...DEFAULT_MEMORY, compactMaxChars: DEFAULT_COMPACT_MAX_CHARS };
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('config: memory must be an object');
   const o = raw as Record<string, unknown>;
-  const out = { ...DEFAULT_MEMORY };
+  const out: LocalMemoryConfig = { ...DEFAULT_MEMORY, compactMaxChars: DEFAULT_COMPACT_MAX_CHARS };
   for (const key of MEMORY_KEYS) {
     const v = o[key];
     if (v === undefined || v === null) continue;
@@ -71,6 +90,13 @@ export function memoryOf(raw: unknown): MemoryConfig {
   if (out.reviewThresholdChars < out.frameChars || out.reviewThresholdChars > out.fileCapChars) {
     throw new Error('config: memory.reviewThresholdChars must be from memory.frameChars to memory.fileCapChars');
   }
+  const c = o.compactMaxChars;
+  if (c !== undefined && c !== null) {
+    const [low, high] = COMPACT_MAX_BOUNDS;
+    if (typeof c !== 'number' || !Number.isInteger(c) || c < low || c > high) throw new Error(`config: memory.compactMaxChars must be a whole number from ${low} to ${high}`);
+    out.compactMaxChars = c;
+  }
+  if (out.compactMaxChars > out.fileCapChars) throw new Error('config: memory.compactMaxChars must be at most memory.fileCapChars');
   return out;
 }
 
@@ -105,10 +131,12 @@ export function sanitizeSettings(raw: Record<string, unknown>): SanitizedSetting
 // Applied operator settings > local agent.json > built-in defaults (`local` already
 // holds the defaults). The relations between keys are settled last: each key may
 // have come from a different place.
-export function resolveMemory(local: MemoryConfig, operator: Partial<MemoryConfig>): MemoryConfig {
+// The compaction limit is local, so only its relation to the file cap is settled here.
+export function resolveMemory(local: LocalMemoryConfig, operator: Partial<MemoryConfig>): LocalMemoryConfig {
   const m = { ...local, ...operator };
   m.fileCapChars = Math.max(m.fileCapChars, m.frameChars);
   m.reviewThresholdChars = clamp(m.reviewThresholdChars, m.frameChars, m.fileCapChars);
+  m.compactMaxChars = Math.min(m.compactMaxChars, m.fileCapChars);
   return m;
 }
 

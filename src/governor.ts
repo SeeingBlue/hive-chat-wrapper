@@ -34,6 +34,13 @@ import type { Usage } from './adapters/types.ts';
 export type Currency = 'tokens' | 'usd';
 export type GovTier = 'full' | 'present' | 'exhausted';
 
+// One failed model call is a blip,
+// not a failing backend. The backend counts as failing, and the agent steps away
+// from its rooms as at exhaustion, only once this many calls in a row have failed
+// (timeouts, adapter errors; a rejected reply is a call that answered). The next
+// call that succeeds ends it.
+export const AWAY_AFTER_FAILURES = 2;
+
 export const DEFAULT_CEILING_MULTIPLIER = 3;
 export const DEFAULT_HOURLY_CAP_FRACTION = 0.25;
 export const SPEND_WINDOW_MS = 3_600_000;
@@ -137,7 +144,8 @@ export class Governor {
   private readonly reservations = new Map<number, Reservation>();
   private nextId = 1;
   private minListen = 0; // the last minimum listening cost asked about
-  failing = false; // a backend whose calls fail steps down as at exhaustion
+  failing = false; // AWAY_AFTER_FAILURES calls in a row failed: steps down as at exhaustion
+  failedInARow = 0; // model calls failed since the last one that succeeded
   vendorLimitedUntil = 0; // vendor's own limit reached
   onOverage: ((e: OverageEvent) => void) | null = null;
   onHourlyCap: ((e: HourlyCapEvent) => void) | null = null;
@@ -362,13 +370,21 @@ export class Governor {
     this.onOverage?.(event);
   }
 
-  noteSuccess(): void {
+  // A model call answered. Returns how many failed calls in a row it ended.
+  noteSuccess(): number {
+    const ended = this.failedInARow;
+    this.failedInARow = 0;
     this.failing = false;
     this.vendorLimitedUntil = 0;
+    return ended;
   }
 
-  noteFailure(): void {
-    this.failing = true;
+  // A model call failed. Returns the failures in a row, this one included: at
+  // AWAY_AFTER_FAILURES the backend counts as failing.
+  noteFailure(): number {
+    this.failedInARow++;
+    if (this.failedInARow >= AWAY_AFTER_FAILURES) this.failing = true;
+    return this.failedInARow;
   }
 
   noteVendorLimit(retryAfterMs: number | null): void {
@@ -377,7 +393,8 @@ export class Governor {
 
   // Presence tier: attentive → present at 75 % spent, → watch/away at 100 %.
   // Inability to reserve the minimum listening call counts as exhaustion
-  // (hard-cap only), as do failing calls and the vendor's own limit.
+  // (hard-cap only), as do failed calls (AWAY_AFTER_FAILURES in a row) and the
+  // vendor's own limit.
   tier(minListenAmount: number): GovTier {
     this.minListen = minListenAmount;
     if (this.failing || this.now() < this.vendorLimitedUntil) return 'exhausted';

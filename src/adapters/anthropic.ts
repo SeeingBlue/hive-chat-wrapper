@@ -6,7 +6,7 @@
 // maxCost = input bound × input price + max_tokens × output price, where the
 // input bound is the UTF-8 byte length of system + prompt (each token covers
 // at least one byte) plus a small framing overhead.
-import { AdapterError } from './types.ts';
+import { AdapterError, callTimeoutMs } from './types.ts';
 import type { CallOpts, CallResult, CallSpec, ModelAdapter, Tier, Usage } from './types.ts';
 
 export interface TierPrice {
@@ -107,7 +107,7 @@ export class AnthropicAdapter implements ModelAdapter {
           'anthropic-version': this.cfg.anthropicVersion ?? '2023-06-01',
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.any([AbortSignal.timeout(this.cfg.timeoutMs ?? 120_000), this.closer.signal]),
+        signal: AbortSignal.any([AbortSignal.timeout(callTimeoutMs(this.cfg.timeoutMs ?? 120_000, opts)), this.closer.signal]),
       });
     } catch (e) {
       // The request may have been processed: settle conservatively at the bound.
@@ -140,6 +140,7 @@ export class AnthropicAdapter implements ModelAdapter {
       if (typeof t === 'string' && t.includes('tool')) throw new AdapterError('violation', `unexpected ${t} content block`, null, usage);
       if (t === 'text' && typeof block.text === 'string') text += block.text;
     }
-    return { text, usage };
+    // The model the API says answered, else the one asked for.
+    return { text, usage, model: typeof json?.model === 'string' && json.model.trim() ? json.model.trim() : model };
   }
 }

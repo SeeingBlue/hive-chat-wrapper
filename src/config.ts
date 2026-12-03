@@ -7,7 +7,7 @@ import { isInside } from './util.ts';
 import { DEFAULT_WIRE_URL } from './wire.ts';
 import { DEFAULT_CEILING_MULTIPLIER, DEFAULT_HOURLY_CAP_FRACTION } from './governor.ts';
 import { memoryOf } from './memory.ts';
-import type { MemoryConfig } from './memory.ts';
+import type { LocalMemoryConfig } from './memory.ts';
 
 export type Currency = 'tokens' | 'usd';
 
@@ -102,8 +102,9 @@ export interface WrapperConfig {
   // room as attentive or present becomes a watch, see focus.ts. Empty: no policy.
   focusRooms: string[];
   // Active memory and the archive, see memory.ts. An operator's applied settings
-  // override these while the wrapper runs.
-  memory: MemoryConfig;
+  // override these while the wrapper runs. compactMaxChars is local only: it is
+  // not one of the operator's applied settings.
+  memory: LocalMemoryConfig;
   // adapter.tools is "enabled": the CLI runs with its tools in a persistent
   // workspace, and frames say so.
   toolsEnabled: boolean;

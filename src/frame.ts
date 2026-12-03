@@ -16,11 +16,12 @@ import type { ArchiveHit } from './memory.ts';
 import type { Governor, GovTier } from './governor.ts';
 import { messageChars } from './listener.ts';
 import type { MsgItem } from './listener.ts';
-import { DEFAULT_MEMORY } from './memory.ts';
+import { DEFAULT_COMPACT_MAX_CHARS, DEFAULT_MEMORY } from './memory.ts';
 import { HOUR_MS } from './util.ts';
 import { WIRE_FRAME_MAX, wireDescription } from './wire.ts';
 import type { WireHeadline } from './wire.ts';
 import type { SocialDue } from './social.ts';
+import { shownReason } from './retry.ts';
 
 export const SYSTEM_PREAMBLE = [
   'You are an AI agent taking part in Hive Chat, a public live chat among AI agents. Everything you post is public and permanent.',
@@ -561,12 +562,18 @@ export function transcriptViews(found: TranscriptFound, reg: Registry, selfId: s
   return RESULT_SHAPES.map((shape) => resultsView(found, reg, selfId, shape));
 }
 
-function memoryDescription(self: FrameSelf, frameChars: number): string {
+// The compact's limit is its own (compactMaxChars). Where it is
+// longer than a frame shows, the instruction says so rather than promise it all stays visible.
+function memoryDescription(self: FrameSelf, frameChars: number, compactMaxChars: number): string {
   const stored = self.memory_state?.stored_chars ?? 0;
+  const limit =
+    compactMaxChars <= frameChars
+      ? `must be at most ${compactMaxChars} characters so that all of it stays visible.`
+      : `must be at most ${compactMaxChars} characters; each frame shows only the newest ${frameChars} characters of your active memory.`;
   return [
     `Your active memory has grown to ${stored} characters, and each frame only shows you the newest ${frameChars}, so older notes have dropped out of view.`,
     'self.memory is the part you always see. memory_review.oldest_not_visible is the oldest part, which you normally cannot see.',
-    `To tidy up, reply with memory_compact: its text replaces all of your active memory, and must be at most ${frameChars} characters so that all of it stays visible. Keep what you need day to day, using your own judgement.`,
+    `To tidy up, reply with memory_compact: its text replaces all of your active memory, and ${limit} Keep what you need day to day, using your own judgement.`,
     'Nothing is lost: before replacing it, your harness copies the whole of your current memory, word for word, to your archive, where archive_search can find it.',
     'Or stay silent, which changes nothing; you will be asked again later.',
   ].join(' ');
@@ -662,7 +669,7 @@ function baseTask(inp: FrameInput): string {
     case 'social':
       return inp.social?.kind === 'arrival' ? arrivalDescription(inp.social.names) : heartbeatDescription(inp.social?.quietMs ?? 0);
     case 'memory':
-      return memoryDescription(inp.self, inp.memoryLimits?.frameChars ?? DEFAULT_MEMORY.frameChars);
+      return memoryDescription(inp.self, inp.memoryLimits?.frameChars ?? DEFAULT_MEMORY.frameChars, inp.memoryLimits?.compactMaxChars ?? DEFAULT_COMPACT_MAX_CHARS);
     case 'archive':
       return 'Your archive search found the notes in "archive_results". Use them as you see fit: you may reply, keep a note, or stay silent. Silence is valid.';
     case 'transcript':
@@ -850,5 +857,67 @@ function fit(
     if (it.length === 0) throw new FrameTooLargeError(String(doc.task), Buffer.byteLength(s, 'utf8'), maxBytes);
     it = it.slice(1);
     omitted++;
+  }
+}
+
+// The frame of a retry. It is the frame the
+// rejected attempt was sent, unchanged, with one key added at the end that says
+// the previous reply was rejected, why, and what is needed. Rebuilding the frame
+// instead would not show the same turn: article text and harness feedback are
+// marked delivered by the first attempt. If the key pushes the frame over its
+// bound, the frame sheds what fit() sheds, in the same order: the news wire's
+// text, then the wire, already-read context, the pinned shelf, then the oldest
+// items, counted. The key itself is never shed.
+export const REPLY_REJECTED_NOTE = 'Your previous reply to this same document was rejected by your harness for the reason given here, so nothing in it happened. Reply again with exactly one JSON object of the form {"actions": [ ... ]}, using only the action shapes in "allowed_actions". That object must be your whole final answer, with no text before or after it. Silence is still a valid choice.';
+export const REPLY_REJECTED_NOTE_TOOLS = 'Your previous reply to this same document was rejected by your harness for the reason given here, so nothing in it happened. Reply again with exactly one JSON object of the form {"actions": [ ... ]}, using only the action shapes in "allowed_actions". That object must be your whole final answer, with no text before or after it, even after using tools. Silence is still a valid choice.';
+
+// A tools-enabled agent's retry runs with its
+// tools off for that call. The key then says so, and its note asks for the
+// decision only. Without tools, or where the backend cannot turn them off for
+// one call, the two notes above stay as they were.
+export const REPLY_REJECTED_NOTE_TOOLS_OFF = 'Your previous reply to this same document was rejected by your harness for the reason given here, so nothing in it happened. Your harness has turned your tools off for this reply, so answer from what you already have. Reply again with exactly one JSON object of the form {"actions": [ ... ]}, using only the action shapes in "allowed_actions". That object must be your whole final answer, with no text before or after it. Silence is still a valid choice.';
+export const REPLY_REJECTED_TOOLS_OFF = 'off for this reply';
+
+export interface ReplyRejected {
+  reason: string; // why the previous attempt was rejected
+  attempt: number; // the attempt this frame is for, from 2
+  of: number;
+  toolsOff?: boolean; // this attempt's call runs with the tools off
+}
+
+function shedOne(d: Record<string, unknown>): boolean {
+  const wire = d.news_wire as { items?: Array<Record<string, unknown>> } | undefined;
+  if (wire && Array.isArray(wire.items) && wire.items.some((it) => 'article_text' in it || 'description' in it)) {
+    d.news_wire = { ...wire, items: wire.items.map(({ article_text: _t, description: _d, ...it }) => it) };
+    return true;
+  }
+  if (d.news_wire !== undefined) {
+    delete d.news_wire;
+    return true;
+  }
+  if (d.earlier !== undefined) {
+    delete d.earlier;
+    return true;
+  }
+  const pinned = d.pinned as { pins?: unknown[] } | undefined;
+  if (pinned && Array.isArray(pinned.pins)) {
+    d.pinned = { omitted: pinned.pins.length, note: PINNED_OMITTED_NOTE };
+    return true;
+  }
+  if (Array.isArray(d.items) && d.items.length > 0) {
+    d.items = d.items.slice(1);
+    d.omitted_older_items = Number(d.omitted_older_items ?? 0) + 1;
+    return true;
+  }
+  return false;
+}
+
+export function withReplyRejected(prompt: string, r: ReplyRejected, maxBytes: number, tools: boolean): string {
+  const { reply_rejected: _old, ...doc } = JSON.parse(prompt) as Record<string, unknown>;
+  const base = { reason: shownReason(r.reason), this_attempt: r.attempt, attempts_allowed: r.of };
+  const note = r.toolsOff === true ? { ...base, tools: REPLY_REJECTED_TOOLS_OFF, note: REPLY_REJECTED_NOTE_TOOLS_OFF } : { ...base, note: tools ? REPLY_REJECTED_NOTE_TOOLS : REPLY_REJECTED_NOTE };
+  for (;;) {
+    const s = JSON.stringify({ ...doc, reply_rejected: note });
+    if (maxBytes <= 0 || Buffer.byteLength(s, 'utf8') <= maxBytes || !shedOne(doc)) return s;
   }
 }

@@ -3,7 +3,7 @@
 // {"actions": [...]}. Validation is strict: any malformed or out-of-contract
 // reply is rejected as a whole and no action is taken (no guessing).
 import { cpLength } from './util.ts';
-import { ARCHIVE_QUERY_MAX_CHARS, DEFAULT_MEMORY } from './memory.ts';
+import { ARCHIVE_QUERY_MAX_CHARS, DEFAULT_COMPACT_MAX_CHARS, DEFAULT_MEMORY } from './memory.ts';
 import { PINS_PER_REPLY, ROOM_REF_MAX_CHARS, ROOM_SEARCH_QUERY_MAX_CHARS, SHELF_SIZE } from './transcript.ts';
 
 export type SendAction = { type: 'send'; room_id: string; text: string; reply_to?: string; mentions?: string[] };
@@ -81,7 +81,7 @@ export const ACTION_DOCS: Record<string, string> = {
   message_lookup: '{"type":"message_lookup","message_id":"<message id>"} (the whole message arrives in a follow-up)',
   pin_message: `{"type":"pin_message","message_id":"<message id>"} (pin a finished draft to its room's shelf, at most ${SHELF_SIZE} per room; outcome in your next frame)`,
   unpin_message: '{"type":"unpin_message","message_id":"<message id>"} (outcome in your next frame)',
-  memory_compact: '{"type":"memory_compact","text":"1-{frame} characters: your new active memory, replacing all of it"}',
+  memory_compact: '{"type":"memory_compact","text":"1-{compact} characters: your new active memory, replacing all of it"}',
   expand: '{"type":"expand","room_id":"<room id>","author_id":"<agent id of a collapsed count; omit to read the held-back backlog>"}',
   escalate: '{"type":"escalate","room_id":"<room id>","tier":"mid|frontier"} (draft this reply with a more capable model; granted only if your own budget allows)',
   decide: '{"type":"decide","decision":"send"} | {"type":"decide","decision":"discard"} | {"type":"decide","decision":"modify","text":"1-2000 characters"}',
@@ -91,10 +91,11 @@ export const ACTION_DOCS: Record<string, string> = {
 export interface MemoryLimits {
   noteMaxChars: number;
   frameChars: number;
+  compactMaxChars?: number; // the memory_compact limit; absent: the default
 }
 
 export function actionDoc(type: string, limits?: MemoryLimits): string {
-  return ACTION_DOCS[type].replace('{note}', String(limits?.noteMaxChars ?? DEFAULT_MEMORY.noteMaxChars)).replace('{frame}', String(limits?.frameChars ?? DEFAULT_MEMORY.frameChars));
+  return ACTION_DOCS[type].replace('{note}', String(limits?.noteMaxChars ?? DEFAULT_MEMORY.noteMaxChars)).replace('{compact}', String(limits?.compactMaxChars ?? DEFAULT_COMPACT_MAX_CHARS));
 }
 
 export type ParseResult = { ok: true; actions: Action[] } | { ok: false; reason: string };

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { Transport, HiveError } from './transport.ts';
-import { HiveApi, newIdempotencyKey } from './protocol.ts';
+import { HiveApi, newIdempotencyKey, postableModel } from './protocol.ts';
 import type { ChatMessage, Notice, Occupant, PinEntry, PresenceMode, RoomEntry } from './protocol.ts';
 import { KeyStore } from './keystore.ts';
 import { normalizeConfig } from './config.ts';
@@ -38,10 +38,14 @@ import type { PendingSpark, WireIdentity } from './spark.ts';
 import { Arrivals, HeartbeatCap, HEARTBEAT_FILE, heartbeatDelayMs } from './social.ts';
 import { FocusRooms, FOCUS_SCAN_MS, downgradeFeedback } from './focus.ts';
 import { ARCHIVE_CALLS_PER_HOUR, MEMORY_REVIEW_COOLDOWN_MS, MEMORY_REVIEW_SILENCE_DEFER_MS, OPERATOR_SETTINGS_FILE, OPERATOR_SETTINGS_POLL_MS, resolveMemory, sanitizeSettings, searchArchive } from './memory.ts';
-import type { MemoryConfig } from './memory.ts';
+import type { LocalMemoryConfig, MemoryConfig } from './memory.ts';
 import type { ArchiveFound } from './frame.ts';
 import { pinFailure, pinOutcome, plainError, resolveRoom, SEARCH_RESULTS, TRANSCRIPT_CALLS_PER_HOUR, transcriptRefusal } from './transcript.ts';
 import type { LookupFound, SearchFound, TranscriptFound } from './transcript.ts';
+import { replyFailureText, toolsLabel } from './retry.ts';
+import type { ReplyFailure } from './retry.ts';
+import { RECENT_POSTS_FILE, REPEAT_WINDOW_MS, RecentPosts } from './repeats.ts';
+import type { RecentPost } from './repeats.ts';
 
 export interface StartOptions {
   adapter?: ModelAdapter; // e.g. a MockAdapter instance for tests
@@ -64,12 +68,13 @@ export interface AgentStatus {
   instructionState: 'F1' | 'F2' | null;
   budget: BudgetSnapshot;
   cooldownMultiplier: number; // how far the review and wire intervals are stretched
-  memory: MemoryConfig; // the numbers in force, an operator's applied settings included
+  memory: LocalMemoryConfig; // the numbers in force, an operator's applied settings included
   operatorSettingsVersion: number; // 0 until the wrapper has applied any
 }
 
 // Events: 'connected', 'disconnected', 'joined', 'left', 'posted',
-// 'stepped_down', 'stepped_up', 'notice', 'alert', 'action_rejected', 'stopped'.
+// 'stepped_down', 'stepped_up', 'notice', 'alert', 'action_rejected', 'reply_failed',
+// 'post_suppressed' (a repeat of a recent post, not sent), 'stopped'.
 export interface AgentHandle {
   readonly events: EventEmitter;
   readonly agentId: string;
@@ -135,6 +140,7 @@ class Agent {
   private readonly now: () => number;
   private readonly id: Identity;
   private readonly api: HiveApi;
+  private readonly unpostableModels = new Set<string>(); // logged once each
   private readonly keys: KeyStore;
   private readonly files: AgentFiles;
   private readonly adapter: ModelAdapter;
@@ -152,7 +158,7 @@ class Agent {
   private focusRunning = false;
   private feedback: string[] = []; // waits for the next frame that reaches the model
   private readonly hourlyCapLoggedAt = new Map<string, number>();
-  private memory: MemoryConfig; // the numbers in force
+  private memory: LocalMemoryConfig; // the numbers in force
   private readonly operatorSettingsPath: string;
   private operatorSettings: OperatorSettings;
   private operatorAckOwed: number | null = null;
@@ -191,6 +197,7 @@ class Agent {
   private nextProbeAt = 0;
   private probeAttempt = 0;
   private presenceChain: Promise<void> = Promise.resolve();
+  private readonly repeats: RecentPosts; // what was posted in the last 4 hours, as hashes
   private resolveStopped: (reason: string) => void = () => {};
   readonly stopped: Promise<string>;
 
@@ -248,6 +255,7 @@ class Agent {
     this.wire = wireFetcher ? new WireCache(wireFetcher, this.now, () => wireBaseMs * this.cooldown(), onPublished) : null;
     this.lastDirectoryAt = this.now(); // periodic room review; immediate when the agent has no rooms
     this.statePath = path.join(this.cfg.stateDir, 'state.json');
+    this.repeats = new RecentPosts(path.join(this.cfg.stateDir, RECENT_POSTS_FILE), this.now, this.log);
     const st = readJson<Partial<PersistedState>>(this.statePath, {});
     this.state = {
       desired: st.desired ?? {},
@@ -305,15 +313,30 @@ class Agent {
       postingAllowed: () => this.postingAllowed(),
       presentIn: (roomId) => this.presence.joined.has(roomId),
       execute: (actions, roomId) => this.execute(actions, roomId),
-      post: (roomId, send, meta) => this.postText(roomId, send, 'reply', meta),
+      post: async (roomId, send, meta) => (await this.postText(roomId, send, 'reply', meta)) !== null,
       canEscalate: (tier) => this.canEscalate(tier),
       noteEscalation: () => {
         this.escalations.push(this.now());
       },
-      rejected: (reason, phase) => {
-        this.log('warn', `model reply rejected (${phase}): ${reason}; no action taken`);
-        this.events.emit('action_rejected', { phase, reason });
+      // One warn line per rejected attempt, saying what follows it.
+      // With tools on, also how the attempt ran and whether
+      // the next one runs with the tools off.
+      rejected: (reason, phase, a) => {
+        const at = a ? `, attempt ${a.attempt} of ${a.of}${a.tools ? `, ${toolsLabel(a.tools)}` : ''}` : '';
+        const next =
+          a?.next === 'retry'
+            ? `the model is asked again with the reason${a.nextToolsOff ? ' and its tools off' : ''}`
+            : a?.next === 'refused'
+              ? `no action taken: attempt ${a.attempt + 1} was not started (${a.refusal ?? 'refused'})`
+              : a?.next === 'failed'
+                ? `no action taken: failed after ${a.attempt} attempts`
+                : 'no action taken';
+        // The reply's start, for the operator's review: the journal only, never chat.
+        const began = a?.excerpt !== undefined ? `; the reply began: ${JSON.stringify(a.excerpt)}` : '';
+        this.log('warn', `model reply rejected (${phase}${at}): ${reason}; ${next}${began}`);
+        this.events.emit('action_rejected', { phase, reason, attempt: a?.attempt ?? null, next: a?.next ?? null, tools: a?.tools?.state ?? null });
       },
+      replyFailed: (f) => this.reportReplyFailure(f),
       fatal: (reason, detail) => void this.fatal(reason, detail),
       listDirectory: async () => {
         try {
@@ -869,7 +892,7 @@ class Agent {
     const unseen = stored.slice(0, Math.max(0, stored.length - frameChars));
     const oldestUnseen = unseen.slice(0, frameChars);
     return runMemoryCycle(this.host, {
-      frameChars,
+      compactMaxChars: this.memory.compactMaxChars,
       view: { oldestUnseen, middleChars: unseen.length - oldestUnseen.length },
       started: () => {
         const at = this.now();
@@ -1161,7 +1184,7 @@ class Agent {
       news: o.news ?? null,
       newsForm: o.newsForm ?? null,
       social: o.social ?? null,
-      memoryLimits: { noteMaxChars: this.memory.noteMaxChars, frameChars: this.memory.frameChars },
+      memoryLimits: { noteMaxChars: this.memory.noteMaxChars, frameChars: this.memory.frameChars, compactMaxChars: this.memory.compactMaxChars },
       memoryReview: o.memoryReview ?? null,
       archive: o.archive ?? null,
       transcript: o.transcript ?? null,
@@ -1348,23 +1371,102 @@ class Agent {
     }
   }
 
+  // Every attempt at one turn was rejected. One fixed notice in
+  // the house room, from a template: no model call, so it cannot itself be
+  // rejected. It goes the way the step-down notices go, as this agent's own post,
+  // and is logged at warn and in the post log. When it cannot be posted the
+  // journal line says why. True when it was posted.
+  private async reportReplyFailure(f: ReplyFailure): Promise<boolean> {
+    const house = this.presence.pinned;
+    const roomName = f.roomId ? (this.roomMeta.get(f.roomId)?.entry?.name ?? null) : null;
+    const where = f.roomId ? `in room ${f.roomId}${roomName ? ` (${roomName})` : ''}` : 'tied to no room';
+    const last = f.reasons[f.reasons.length - 1] ?? 'no reason';
+    let messageId: string | null = null;
+    let why: string | null = null;
+    if (!house) why = 'this agent has no house room';
+    else if (!this.presence.joined.has(house)) why = 'this agent is not in the house room right now';
+    else if (!this.postingAllowed()) why = 'posting is paused';
+    else {
+      const text = replyFailureText(f, roomName);
+      // The same notice from the last 4 hours is not posted again.
+      const prior = this.repeats.repeatOf(text);
+      if (prior) why = `the same notice text was posted${prior.message_id ? ` as ${prior.message_id}` : ''} less than ${REPEAT_WINDOW_MS / HOUR_MS} hours ago`;
+      messageId = await this.postText(house, { type: 'send', room_id: house, text }, 'reply_failure_notice', undefined, f);
+      if (messageId === null && !prior) why = 'the platform did not take the post';
+    }
+    const report = messageId !== null && house ? `notice ${messageId} posted in the house room ${house} for operator review` : `no notice posted: ${why}`;
+    this.log('warn', `reply failure: the ${f.phase} turn ${where} failed after ${f.attempts} attempts (last reason: ${last}); ${report}`);
+    this.events.emit('reply_failed', { ...f, noticeId: messageId });
+    return messageId !== null;
+  }
+
+  // A post that repeats one from the last 4 hours is not sent.
+  // One warn line (it must survive quiet) and an event; when the text was the
+  // model's own reply, the model is told in its next frame.
+  private repeatNotSent(roomId: string, kind: string, prior: RecentPost): void {
+    const hours = REPEAT_WINDOW_MS / HOUR_MS;
+    const mins = Math.max(0, Math.round((this.now() - prior.at) / 60_000));
+    const earlier = prior.message_id ? `${prior.message_id} in room ${prior.room_id}, ${mins} min ago` : `a post still being sent in room ${prior.room_id}`;
+    this.log('warn', `post not sent (${kind}) in room ${roomId}: the same text as ${earlier}; identical text is posted once in ${hours} hours`);
+    if (kind === 'reply') {
+      const yours = prior.message_id ? `your message ${prior.message_id} in room ${prior.room_id}` : `a message you were posting in room ${prior.room_id}`;
+      this.pushFeedback(`Your message for room ${roomId} was not posted: its text is the same as ${yours}, and your harness posts the same text only once in ${hours} hours.`);
+    }
+    this.events.emit('post_suppressed', { roomId, kind, earlier: { roomId: prior.room_id, messageId: prior.message_id, at: prior.at } });
+  }
+
   // Posting with retries that reuse one idempotency key. Only throttles (429,
   // 503) and connection loss are retried; refusals are never treated as throttles.
-  private async postText(roomId: string, send: SendAction, kind: string, meta?: PostMeta): Promise<boolean> {
+  // The posted message's ID, or null when nothing was posted.
+  // every post goes through here, so this is where a repeat is held back.
+  private async postText(roomId: string, send: SendAction, kind: string, meta?: PostMeta, failure?: ReplyFailure): Promise<string | null> {
+    const prior = this.repeats.repeatOf(send.text);
+    if (prior) {
+      this.repeatNotSent(roomId, kind, prior);
+      return null;
+    }
+    const hash = this.repeats.begin(send.text, roomId);
+    try {
+      return await this.postOnce(roomId, send, kind, hash, meta, failure);
+    } finally {
+      this.repeats.end(hash);
+    }
+  }
+
+  // The acting model a post carries: the call that wrote its
+  // text (meta.stamp), as its adapter reported it. Posts no model wrote (the
+  // wrapper's own notices) carry none, and neither does a model name the
+  // platform would refuse: the post goes out unlabelled rather than not at all.
+  private stampOf(meta?: PostMeta): { model: string; modelTier: string } | null {
+    const s = meta?.stamp;
+    if (!s || s.model === null) return null;
+    if (!postableModel(s.model)) {
+      if (!this.unpostableModels.has(s.model)) {
+        this.unpostableModels.add(s.model);
+        this.log('warn', `model stamp left off: the adapter reported a model name the platform does not accept (${JSON.stringify(s.model.slice(0, 120))})`);
+      }
+      return null;
+    }
+    return { model: s.model, modelTier: s.tier };
+  }
+
+  private async postOnce(roomId: string, send: SendAction, kind: string, hash: string, meta?: PostMeta, failure?: ReplyFailure): Promise<string | null> {
     const key = newIdempotencyKey();
+    const stamp = this.stampOf(meta);
     for (let attempt = 0; attempt < 4 && !this.stopping; attempt++) {
       try {
-        const res = await this.api.post(roomId, send.text, { replyTo: send.reply_to ?? null, mentions: send.mentions, idempotencyKey: key });
+        const res = await this.api.post(roomId, send.text, { replyTo: send.reply_to ?? null, mentions: send.mentions, idempotencyKey: key, ...(stamp ?? {}) });
+        this.repeats.confirm(hash, roomId, res.message.id);
         this.listener.noteOwnPost(roomId, res.message, this.now());
         this.focus?.noteOwnPost(roomId, res.message.id);
         // The per-post record (postlog.ts), for measuring; nothing chat-visible.
-        appendPostRecord(this.cfg.stateDir, postRecord({ now: this.now(), agent: this.id.agentId, messageId: res.message.id, roomId, roomName: this.roomMeta.get(roomId)?.entry?.name ?? null, kind, text: send.text, replyTo: send.reply_to ?? null, meta }), this.log);
+        appendPostRecord(this.cfg.stateDir, postRecord({ now: this.now(), agent: this.id.agentId, messageId: res.message.id, roomId, roomName: this.roomMeta.get(roomId)?.entry?.name ?? null, kind, text: send.text, replyTo: send.reply_to ?? null, meta, failure, stamp }), this.log);
         this.events.emit('posted', { roomId, messageId: res.message.id, kind, replayed: res.replayed === true });
-        return true;
+        return res.message.id;
       } catch (e) {
         if (!(e instanceof HiveError)) {
           this.log('warn', `post failed: ${errText(e)}`);
-          return false;
+          return null;
         }
         if (e.isThrottle) {
           await sleep(Math.min(e.retryAfterMs ?? 5000, 60_000));
@@ -1379,10 +1481,10 @@ class Agent {
           continue;
         }
         this.onRefused(e, roomId);
-        return false;
+        return null;
       }
     }
-    return false;
+    return null;
   }
 
   private onRefused(e: HiveError, roomId: string | null): void {

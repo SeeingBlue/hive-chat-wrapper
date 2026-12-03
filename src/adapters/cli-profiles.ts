@@ -40,6 +40,10 @@ export interface ParsedRun {
   permissionMode: string | null;
   isError: boolean;
   errorHint: string;
+  // The model the CLI's own output names for this run, where
+  // its format is known to carry one (claude-code's init event); else null, and
+  // the adapter reports the model it launched the CLI with.
+  model: string | null;
 }
 
 export interface EventParser {
@@ -48,12 +52,14 @@ export interface EventParser {
   finish(): void; // resolves text and tool events left unfinished
 }
 
-export type DirBase = 'root' | 'config' | 'home' | 'persist';
+// toolsOff: <stateDir>/cli/tools-off, the tools-off form's own files.
+export type DirBase = 'root' | 'config' | 'home' | 'persist' | 'toolsOff';
 
 export interface SeedFile {
   base: DirBase;
   path: string; // relative to base
   content: string;
+  denyConfig?: boolean; // part of a tools-off form's deny configuration, checked before and after the call
 }
 
 export interface CredentialFile {
@@ -75,6 +81,13 @@ export interface CliProfile {
   createParser(): EventParser;
   // Arguments that must never reach this CLI, even from a config override.
   forbiddenArgs: RegExp | null;
+  // Project-level config in the working directory that could widen a tools-off
+  // call's denials (ToolsOffMode below).
+  projectConfigPaths: string[];
+  // A tools-off call by deny rules: why its filled arguments do not carry them.
+  denyArgsProblem?(args: string[]): string | null;
+  // A tools-off call by deny rules: the permission mode its init must report.
+  expectedPermissionMode?: string;
   // Tool names whose execution a tool-free call tolerates for this profile:
   // the vendor's internal orchestration steps, which its permission system
   // does not govern and which cannot touch the world themselves (a spawned
@@ -93,6 +106,27 @@ export interface CliProfile {
   // adapter.tools "enabled": the arguments and seed files used
   // instead of the tool-denying ones. {maxTurns} is adapter.toolsMaxTurns.
   tools: ToolsMode;
+  // adapter.tools "enabled": one call with the tools off,
+  // for the retries of a rejected reply.
+  toolsOff: ToolsOffMode;
+}
+
+// The launch of ONE call of a
+// tools-enabled agent with its tools off. It is the profile's tool-denying form
+// (the one a tools-off agent runs and the startup probe certifies), adapted only
+// where that form keeps its deny in a file the tools launch also writes: such a
+// file is seeded under <stateDir>/cli/tools-off instead and the call is pointed
+// at it (envDirs), or the deny is given as a per-call override. The call runs in
+// the agent's files directory, as the tool-denying form does. Nothing the tools
+// launch uses is changed, so the next call runs exactly as configured.
+export interface ToolsOffMode {
+  how: 'removed' | 'denied'; // see ToolsOffSupport in types.ts
+  argsTemplate: string[];
+  seedFiles: SeedFile[]; // base 'toolsOff' only
+  envDirs: Array<{ name: string; rel: string }>; // under <stateDir>/cli/tools-off, for the call only
+  extraEnv: Record<string, string>;
+  mechanism: string; // in plain words, for the startup line
+  gap: string | null; // what no per-call setting of this CLI turns off
 }
 
 // The CLI's own web tools are then set by the web policy: its
@@ -125,6 +159,7 @@ function emptyRun(): ParsedRun {
     permissionMode: null,
     isError: false,
     errorHint: '',
+    model: null,
   };
 }
 
@@ -233,6 +268,9 @@ export function claudeParser(): EventParser {
         out.initSeen = true;
         out.declaredTools = Array.isArray(ev.tools) ? ev.tools : null;
         out.mcpServers = Array.isArray(ev.mcp_servers) ? ev.mcp_servers : null;
+        // The model the CLI resolved --model to (an alias such
+        // as "opus" names a dated model here).
+        if (typeof ev.model === 'string' && ev.model.trim()) out.model = ev.model.trim();
         return;
       }
       if (isClaudeToolBlock(ev.type)) {
@@ -607,20 +645,22 @@ const BASE_ENV_ALLOWLIST = ['PATH', 'LANG', 'LC_ALL', 'TZ'];
 // VERIFY AGAINST YOUR INSTALLED CLI VERSION: flag and variable names change
 // between releases. If any flag is wrong the CLI fails and the startup probe
 // refuses to run, which is the intended failure mode.
+const CLAUDE_CODE_ARGS = [
+  '-p',
+  '--output-format', 'stream-json',
+  '--verbose',
+  '--model', '{model}',
+  '--max-turns', '1',
+  '--tools', '', // empty allowlist: no built-in tools
+  '--strict-mcp-config',
+  '--mcp-config', '{mcpConfig}', // {"mcpServers":{}}
+  '--settings', '{settings}', // {"disableAllHooks":true,...}
+  '--disable-slash-commands',
+];
+
 export const CLAUDE_CODE_PROFILE: CliProfile = {
   id: 'claude-code',
-  argsTemplate: [
-    '-p',
-    '--output-format', 'stream-json',
-    '--verbose',
-    '--model', '{model}',
-    '--max-turns', '1',
-    '--tools', '', // empty allowlist: no built-in tools
-    '--strict-mcp-config',
-    '--mcp-config', '{mcpConfig}', // {"mcpServers":{}}
-    '--settings', '{settings}', // {"disableAllHooks":true,...}
-    '--disable-slash-commands',
-  ],
+  argsTemplate: CLAUDE_CODE_ARGS,
   extraEnv: {
     CLAUDE_CODE_MAX_OUTPUT_TOKENS: '{maxOutputTokens}',
     DISABLE_AUTOUPDATER: '1',
@@ -641,6 +681,7 @@ export const CLAUDE_CODE_PROFILE: CliProfile = {
   credentialFiles: [],
   createParser: claudeParser,
   forbiddenArgs: null,
+  projectConfigPaths: [],
   limitPattern: LIMIT_RE,
   // Tools on: no --tools allowlist and no other tool-denial argument, so the
   // CLI's standard tool set is there. -p cannot answer permission prompts, so
@@ -666,24 +707,39 @@ export const CLAUDE_CODE_PROFILE: CliProfile = {
       { base: 'root', path: 'settings.json', content: JSON.stringify({ disableAllHooks: true, enableAllProjectMcpServers: false }) },
     ],
   },
+  // Tools off for one call: the tool-denying arguments. `--tools ""` empties the
+  // built-in tool list ("Use "" to disable all tools", the CLI's own help), and
+  // the MCP config the tools launch uses is the same empty, strict one; its
+  // settings file stays (hooks off), with nothing left for its rules to govern.
+  toolsOff: {
+    how: 'removed',
+    argsTemplate: CLAUDE_CODE_ARGS,
+    seedFiles: [],
+    envDirs: [],
+    extraEnv: {},
+    mechanism: '--tools "" (no built-in tools), --max-turns 1, the empty strict MCP config',
+    gap: null,
+  },
 };
 
 // Verified live on grok 1.0.70: this full denylist empties the declared list;
 // an empty --tools allowlist does not.
 export const GROK_DENIED_TOOLS = 'run_terminal_cmd,run_terminal_command,read_file,search_replace,list_dir,grep,kill_task,kill_command_or_subagent,task,spawn_subagent,todo_write,get_task_output,get_command_or_subagent_output,wait_tasks,wait_commands_or_subagents,scheduler_create,scheduler_delete,scheduler_list,monitor,search_tool,use_tool,workflow,enter_plan_mode,exit_plan_mode,ask_user_question,send_feedback,image_gen,image_edit,image_to_video,reference_to_video,write,web_search,web_fetch,Agent';
 
+const GROK_ARGS = [
+  '--single', '{prompt}',
+  '--output-format', 'streaming-json',
+  '-m', '{model}',
+  '--max-turns', '1',
+  '--disallowed-tools', GROK_DENIED_TOOLS,
+  '--disable-web-search',
+  '--no-subagents',
+];
+
 // Passes the startup probe.
 export const GROK_PROFILE: CliProfile = {
   id: 'grok',
-  argsTemplate: [
-    '--single', '{prompt}',
-    '--output-format', 'streaming-json',
-    '-m', '{model}',
-    '--max-turns', '1',
-    '--disallowed-tools', GROK_DENIED_TOOLS,
-    '--disable-web-search',
-    '--no-subagents',
-  ],
+  argsTemplate: GROK_ARGS,
   extraEnv: {},
   envAllowlist: BASE_ENV_ALLOWLIST,
   credentialEnv: 'XAI_API_KEY',
@@ -692,12 +748,25 @@ export const GROK_PROFILE: CliProfile = {
   credentialFiles: [],
   createParser: grokParser,
   forbiddenArgs: /^(--always-approve|--yolo|--dangerously.*)$/,
+  projectConfigPaths: ['.grok'],
   limitPattern: VENDOR_LIMIT_RE,
   // Tools on: no --disallowed-tools, and neither of the other two denials
   // (--disable-web-search, --no-subagents): the CLI's standard set.
   tools: {
     argsTemplate: ['--single', '{prompt}', '--output-format', 'streaming-json', '-m', '{model}', '--max-turns', '{maxTurns}'],
     seedFiles: [],
+  },
+  // Tools off for one call: the tool-denying arguments (verified live on grok
+  // 1.0.70 to empty the declared list), plus the server-side search switch the
+  // web policy uses when search is denied (cli-web.ts).
+  toolsOff: {
+    how: 'removed',
+    argsTemplate: GROK_ARGS,
+    seedFiles: [],
+    envDirs: [],
+    extraEnv: { GROK_BACKEND_SEARCH: '0' },
+    mechanism: '--disallowed-tools (every tool), --disable-web-search, --no-subagents, --max-turns 1, GROK_BACKEND_SEARCH=0',
+    gap: 'server-side search runs inside the model request and may not show in the event stream; GROK_BACKEND_SEARCH=0 is its only switch, and that value format is unproven',
   },
 };
 
@@ -744,6 +813,8 @@ export const CURSOR_PROFILE: CliProfile = {
   orchestrationTools: ['taskToolCall', 'updateTodosToolCall', 'awaitToolCall', 'switchModeToolCall', 'interaction_query'],
   createParser: cursorParser,
   forbiddenArgs: /^(--force|-f|--yolo|--approve-mcps|--dangerously.*)$/,
+  projectConfigPaths: ['.cursor'],
+  denyArgsProblem: () => null, // the tools-off form's deny config is its seed file
   limitPattern: VENDOR_LIMIT_RE,
   // Tools on: the deny file is replaced by one that allows shell, file and web
   // tools without a prompt (print mode cannot answer one), at both places
@@ -755,6 +826,20 @@ export const CURSOR_PROFILE: CliProfile = {
       { base: 'home', path: '.cursor/cli-config.json', content: JSON.stringify(CURSOR_TOOLS_PERMISSIONS) },
       { base: 'home', path: '.config/cursor/cli-config.json', content: JSON.stringify(CURSOR_TOOLS_PERMISSIONS) },
     ],
+  },
+  // Tools off for one call: the deny config, in a directory of its own. The
+  // installed CLI (2026.10.22-27dcf5f, read from its bundle) takes its config
+  // directory, cli-config.json included, from CURSOR_CONFIG_DIR before
+  // XDG_CONFIG_HOME and ~/.cursor, and finds its login (auth.json) under
+  // XDG_CONFIG_HOME independently, so the call keeps the one login.
+  toolsOff: {
+    how: 'denied',
+    argsTemplate: ['-p', '--output-format', 'stream-json', '--model', '{model}', '--trust', '{prompt}'],
+    seedFiles: [{ base: 'toolsOff', path: 'cursor/cli-config.json', content: JSON.stringify(CURSOR_PERMISSIONS), denyConfig: true }],
+    envDirs: [{ name: 'CURSOR_CONFIG_DIR', rel: 'cursor' }],
+    extraEnv: {},
+    mechanism: 'CURSOR_CONFIG_DIR points the call at a wrapper-owned cli-config.json that denies Shell, Read, Write, WebFetch and MCP',
+    gap: 'Cursor has no flag that removes its tools and its init event lists none: the model still sees them and the CLI refuses those the deny rules govern; its glob/grep discovery, its orchestration steps and X search are not governed by them. CURSOR_CONFIG_DIR is read from the installed bundle, not seen in a live run',
   },
 };
 
@@ -771,18 +856,20 @@ export const ANTIGRAVITY_SETTINGS = JSON.stringify({
   },
 });
 
+const ANTIGRAVITY_ARGS = [
+  '--output-format', 'stream-json',
+  '--disable-slash-commands',
+  '--model', '{model}',
+  '--settings', ANTIGRAVITY_SETTINGS,
+  '--print={prompt}',
+];
+
 // Cannot pass the startup probe: the init tool list is a fixed registry that
 // no setting shrinks, so a tool-free run fails the per-call declared-tools
 // check as well. Usable with tools on.
 export const ANTIGRAVITY_PROFILE: CliProfile = {
   id: 'antigravity',
-  argsTemplate: [
-    '--output-format', 'stream-json',
-    '--disable-slash-commands',
-    '--model', '{model}',
-    '--settings', ANTIGRAVITY_SETTINGS,
-    '--print={prompt}',
-  ],
+  argsTemplate: ANTIGRAVITY_ARGS,
   extraEnv: {},
   envAllowlist: BASE_ENV_ALLOWLIST,
   credentialEnv: null,
@@ -791,6 +878,12 @@ export const ANTIGRAVITY_PROFILE: CliProfile = {
   credentialFiles: [{ source: 'antigravity-oauth-token', target: '.gemini/antigravity-cli/antigravity-oauth-token' }],
   createParser: antigravityParser,
   forbiddenArgs: /^(--yolo|--force|--dangerously.*)$/,
+  projectConfigPaths: ['.agents', '.gemini'],
+  denyArgsProblem(args) {
+    const i = args.indexOf('--settings');
+    return i >= 0 && args[i + 1] === ANTIGRAVITY_SETTINGS ? null : 'the --settings deny rules are not the ones the wrapper defines';
+  },
+  expectedPermissionMode: 'request-review',
   orchestrationTools: ['invoke_subagent', 'define_subagent', 'manage_task', 'manage_subagents', 'manage_inbox', 'send_message', 'wait', 'wait_5_seconds', 'finish', 'ask_question', 'ask_permission', 'ask_custom_permission', 'list_permissions', 'list_plugin_accounts', 'command_status'],
   limitPattern: VENDOR_LIMIT_RE,
   // Tools on: no --settings deny rules, so the CLI runs its standard tool set
@@ -799,10 +892,25 @@ export const ANTIGRAVITY_PROFILE: CliProfile = {
     argsTemplate: ['--output-format', 'stream-json', '--disable-slash-commands', '--model', '{model}', '--print={prompt}'],
     seedFiles: [],
   },
+  // Tools off for one call: the tool-denying arguments, whose one --settings
+  // ("settings for this session only, never saved") carries the deny rules.
+  toolsOff: {
+    how: 'denied',
+    argsTemplate: ANTIGRAVITY_ARGS,
+    seedFiles: [],
+    envDirs: [],
+    extraEnv: {},
+    mechanism: 'one --settings for the call: deny command, read_file, write_file, read_url, execute_url and mcp, permission mode request-review',
+    gap: 'agy has no flag that removes its tools: its declared list is fixed, so the model still sees them and the CLI refuses those the deny rules govern. search_web has no permission check and stays callable, and orchestration steps (subagents, task bookkeeping) run, inheriting the deny rules',
+  },
 };
 
 function disableFlags(features: string[]): string[] {
   return features.flatMap((f) => ['--disable', f]);
+}
+
+function isDisabled(args: string[], feature: string): boolean {
+  return args.some((a, i) => a === '--disable' && args[i + 1] === feature);
 }
 
 const CODEX_ALWAYS_DISABLED = ['apps', 'plugins', 'browser_use', 'computer_use', 'image_generation', 'hooks'];
@@ -834,6 +942,11 @@ export const CODEX_PROFILE: CliProfile = {
   credentialFiles: [],
   createParser: codexParser,
   forbiddenArgs: /^(--yolo|--full-auto|--dangerously.*|danger-full-access|workspace-write)$/,
+  projectConfigPaths: ['.codex'],
+  denyArgsProblem(args) {
+    if (isDisabled(args, 'code_mode_host') || (isDisabled(args, 'shell_tool') && isDisabled(args, 'unified_exec'))) return null;
+    return 'neither code_mode_host nor both shell_tool and unified_exec are disabled';
+  },
   limitPattern: VENDOR_LIMIT_RE,
   // Tools on: shell, unified exec and code mode come back, and the config no
   // longer turns web search off (the vendor's default applies). The
@@ -844,6 +957,20 @@ export const CODEX_PROFILE: CliProfile = {
   tools: {
     argsTemplate: [...CODEX_BASE_ARGS, ...disableFlags(CODEX_ALWAYS_DISABLED), '-'],
     seedFiles: [{ base: 'persist', path: 'config.toml', content: '# Written by the Hive wrapper on every start; edits are overwritten.\n' }],
+  },
+  // Tools off for one call: the tool-denying arguments. That form turns web
+  // search off in config.toml, which the tools launch writes too, so the line is
+  // given as a per-call override instead (-c, "Override a configuration value
+  // that would otherwise be loaded from config.toml", the CLI's own help); the
+  // browser features the fetch-denying web policy disables go with it.
+  toolsOff: {
+    how: 'denied',
+    argsTemplate: [...CODEX_BASE_ARGS, ...disableFlags([...CODEX_ALWAYS_DISABLED, 'shell_tool', 'unified_exec', 'code_mode_host', 'browser_use_external', 'in_app_browser']), '-c', 'web_search="disabled"', '-'],
+    seedFiles: [],
+    envDirs: [],
+    extraEnv: {},
+    mechanism: '--disable shell_tool, unified_exec, code_mode_host and the integration and browser features; -c web_search="disabled"; read-only sandbox',
+    gap: 'codex has no flag that removes every tool and no tool list in its events: what remains is refused or fails in the read-only sandbox, not removed',
   },
 };
 
